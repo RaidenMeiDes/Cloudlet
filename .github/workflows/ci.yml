@@ -1,0 +1,59 @@
+name: Build & Release Cloudlet
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/AuraIsland.UI/pnpm-lock.yaml
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build UI & Portable Package
+        shell: pwsh
+        run: ./build.ps1 -Zip
+
+      - name: Build Self-Contained Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: ./build.ps1 -SelfContained -Zip
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cloudlet-win-x64-portable
+          path: dist/Cloudlet-win-x64-portable.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Cloudlet-win-x64-portable.zip
+            dist/Cloudlet-win-x64-standalone.zip

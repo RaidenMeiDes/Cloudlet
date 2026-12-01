@@ -1,0 +1,20 @@
+# .NET build outputs
+bin/
+obj/
+dist/
+*.user
+*.suo
+*.cache
+.vs/
+TestResults/
+
+# Frontend dependencies & compiled wwwroot bundle
+node_modules/
+src/AuraIsland.Host/wwwroot/
+.pnpm-store/
+*.tsbuildinfo
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
