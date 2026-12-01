@@ -25,7 +25,7 @@
 ## ✨ Highlights
 
 - **Zero-Conflict Ecosystem**: Never hooks Taskbar or Start Menu (100% compatible with **Start11 / TranslucentTB**), never hijacks the `WorkerW` wallpaper layer (100% compatible with **Wallpaper Engine / Lively**), and peacefully coexists with native Windows OSDs.
-- **OS-Level Click-Through**: Dynamically clips the overlay HWND via DPI-aware Win32 `SetWindowRgn` so every pixel outside the compact pill passes clicks natively to browser tabs and apps behind it. Automatically hides during fullscreen games and videos.
+- **OS-Level Click-Through & Free Positioning**: Dynamically clips the overlay HWND via DPI-aware Win32 `SetWindowRgn` so every pixel outside the compact pill passes clicks natively to apps behind it; drag the pill or expanded header bar at 120fps to park Cloudlet anywhere on screen with magnetic center snap and edge-safe expansion.
 - **Anti-Cheat Safe by Default**: Runs without admin privileges or kernel drivers. Uses Win32 `GetSystemTimes` + user-mode NVIDIA `nvml.dll` for telemetry, with an optional opt-in Admin High-Precision Sensor mode for CPU package temperatures.
 - **5 Bright & Translucent Themes**: **Pearl (Cloud White)**, **Fluent Ice Glass**, **Aurora Mist**, **System Adaptive**, and **Obsidian OLED**, plus a clean bright Settings Studio.
 

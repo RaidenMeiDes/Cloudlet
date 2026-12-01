@@ -5,9 +5,11 @@ import {
   ClipboardPaste,
   Disc3,
   FolderKanban,
+  Move,
   Palette,
   Pin,
   PinOff,
+  RotateCcw,
   Settings,
   Sparkles,
   Square,
@@ -100,6 +102,9 @@ export function DynamicIsland() {
   const hudTimer = useRef<number | null>(null);
   const dragWatchdogTimer = useRef<number | null>(null);
   const lastBoundsKey = useRef<string>('');
+  const windowDragCandidate = useRef<{ x: number; y: number } | null>(null);
+  const isDraggingWindowRef = useRef(false);
+  const suppressNextClickRef = useRef(false);
 
   // Sync Pomodoro countdown globally even while collapsed
   useEffect(() => {
@@ -201,6 +206,13 @@ export function DynamicIsland() {
       case 'shelf:dragOutEnd':
         setDragHovering(false);
         setExpanded(false);
+        break;
+      case 'window:dragEnd':
+        isDraggingWindowRef.current = false;
+        windowDragCandidate.current = null;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 120);
         break;
       case 'shelf:focusTab':
         setActiveTab('shelf');
@@ -319,13 +331,16 @@ export function DynamicIsland() {
     }
   }, [availableTabs, activeTab]);
 
+  const isCustomPositioned = (config.offsetX ?? 0) !== 0 || (config.offsetY ?? 0) !== 0;
+
   // Compute dynamic dimensions for fluid Framer Motion spring morphing
   const targetDimensions = useMemo(() => {
     if (expanded) {
       return { width: 472, height: 248, radius: Math.max(22, config.cornerRadius) };
     }
     if (quickMenu) {
-      return { width: pomodoro.running ? 368 : 292, height: 42, radius: 999 };
+      const extraCount = (pomodoro.running ? 1 : 0) + (isCustomPositioned ? 1 : 0);
+      return { width: 292 + extraCount * 74, height: 42, radius: 999 };
     }
     if (showHud) {
       return { width: 310, height: 48, radius: Math.min(26, config.cornerRadius) };
@@ -339,7 +354,7 @@ export function DynamicIsland() {
     }
     const idleW = config.idleMetric === 'none' || !config.enableHardware ? 118 : 196;
     return { width: idleW, height: 36, radius: 999 };
-  }, [expanded, quickMenu, pomodoro.running, showHud, slimMode, config.cornerRadius, config.enableMedia, config.idleMetric, config.enableHardware, media.hasMedia, media.isPlaying]);
+  }, [expanded, quickMenu, pomodoro.running, isCustomPositioned, showHud, slimMode, config.cornerRadius, config.enableMedia, config.idleMetric, config.enableHardware, media.hasMedia, media.isPlaying]);
 
   const pillSurfaceStyle = useMemo(() => {
     const op = Math.max(0.55, Math.min(1, config.opacity));
@@ -403,6 +418,7 @@ export function DynamicIsland() {
 
   const handleMouseLeave = () => {
     clearTimers();
+    if (isDraggingWindowRef.current) return;
     if (quickMenu) {
       hoverCloseTimer.current = window.setTimeout(() => setQuickMenu(false), 240);
       return;
@@ -414,6 +430,10 @@ export function DynamicIsland() {
   };
 
   const handlePillClick = () => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     if (quickMenu) return;
     if (!expanded) {
       clearTimers();
@@ -430,7 +450,36 @@ export function DynamicIsland() {
       e.preventDefault();
       clearTimers();
       postToHost('media:toggle');
+      return;
     }
+
+    // Left-button drag candidate on compact pill or expanded header bar
+    if (e.button === 0 && !config.lockPosition && !quickMenu) {
+      const target = e.target as HTMLElement;
+      const onInteractive = Boolean(target.closest('button, input, textarea, a, [data-no-window-drag="true"]'));
+      const onDragZone = !expanded || Boolean(target.closest('[data-window-drag-handle="true"]'));
+      if (!onInteractive && onDragZone) {
+        windowDragCandidate.current = { x: e.clientX, y: e.clientY };
+      }
+    }
+  };
+
+  const handlePillMouseMove = (e: React.MouseEvent) => {
+    const start = windowDragCandidate.current;
+    if (!start || isDraggingWindowRef.current) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (dx * dx + dy * dy > 25) {
+      windowDragCandidate.current = null;
+      isDraggingWindowRef.current = true;
+      suppressNextClickRef.current = true;
+      clearTimers();
+      postToHost('window:startDrag');
+    }
+  };
+
+  const handlePillMouseUp = () => {
+    windowDragCandidate.current = null;
   };
 
   const handlePillContextMenu = (e: React.MouseEvent) => {
@@ -527,6 +576,8 @@ export function DynamicIsland() {
             onMouseLeave={handleMouseLeave}
             onClick={handlePillClick}
             onMouseDown={handlePillMouseDown}
+            onMouseMove={handlePillMouseMove}
+            onMouseUp={handlePillMouseUp}
             onContextMenu={handlePillContextMenu}
             onWheel={handleWheel}
             onUpdate={() => reportBounds(false)}
@@ -563,8 +614,12 @@ export function DynamicIsland() {
                   transition={{ duration: 0.14 }}
                   className="flex h-full w-full flex-col px-4 pt-3 pb-3.5"
                 >
-                  {/* Top Tab Bar + Settings Gear */}
-                  <div className="mb-2.5 flex items-center justify-between">
+                  {/* Top Tab Bar + Drag Handle + Pin + Settings Gear */}
+                  <div
+                    data-window-drag-handle="true"
+                    className={`mb-2.5 flex items-center justify-between ${config.lockPosition ? '' : 'cursor-grab active:cursor-grabbing'}`}
+                    title={config.lockPosition ? undefined : '按住顶栏空白处可拖动移动云檐位置'}
+                  >
                     <div
                       className={`flex items-center gap-1 rounded-full p-0.5 ${
                         isLightTheme ? 'bg-indigo-950/[0.06] ring-1 ring-indigo-950/[0.05]' : 'bg-white/[0.08]'
@@ -610,6 +665,17 @@ export function DynamicIsland() {
                     </div>
 
                     <div className="flex items-center gap-1">
+                      {!config.lockPosition && (
+                        <span
+                          data-window-drag-handle="true"
+                          className={`flex h-7 w-6 cursor-grab items-center justify-center rounded-full active:cursor-grabbing ${
+                            isLightTheme ? 'text-slate-400 hover:text-slate-600' : 'text-white/40 hover:text-white/75'
+                          }`}
+                          title="按住拖动位置（或在紧凑态直接拖动）"
+                        >
+                          <Move className="h-3 w-3" />
+                        </span>
+                      )}
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -690,6 +756,15 @@ export function DynamicIsland() {
                                 running: false,
                                 remainingSeconds: prev.totalSeconds,
                               })),
+                          },
+                        ]
+                      : []),
+                    ...(isCustomPositioned
+                      ? [
+                          {
+                            label: '回居中',
+                            icon: RotateCcw,
+                            action: () => postToHost('window:resetPosition'),
                           },
                         ]
                       : []),

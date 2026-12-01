@@ -27,9 +27,14 @@ public partial class IslandWindow : Window
     private HwndSource? _hwndSource;
     private bool _webViewReady;
     private bool _interactiveFocus;
+    private bool _isDraggingWindow;
+    private Win32Interop.POINT _dragStartCursorPx;
+    private Win32Interop.RECT _dragStartWinRect;
+    private Screen? _dragTargetScreen;
     private Rect _pillBoundsDip = new(202, 8, 196, 36);
     private double _pillRadiusDip = 18;
     private (int l, int t, int r, int b, int rad) _lastRegionPx = (-1, -1, -1, -1, -1);
+    private (int x, int y, int w, int h) _lastWinPosPx = (-99999, -99999, 0, 0);
     private string _currentScreenDevice = string.Empty;
     private WindowContextDto _lastContext = new();
 
@@ -189,6 +194,12 @@ public partial class IslandWindow : Window
     {
         if (_hwnd == IntPtr.Zero) return;
 
+        if (_isDraggingWindow)
+        {
+            HandleActiveWindowDragTick();
+            return;
+        }
+
         // Keep window completely unclickable & hidden during fullscreen apps/games
         if (_lastContext.IsFullscreen && _app.ConfigService.Current.HideOnFullscreen)
         {
@@ -197,6 +208,100 @@ public partial class IslandWindow : Window
         }
 
         UpdateWindowRegion(force: false);
+    }
+
+    private void StartWindowDrag()
+    {
+        if (_hwnd == IntPtr.Zero || _app.ConfigService.Current.LockPosition) return;
+        if (!Win32Interop.GetCursorPos(out _dragStartCursorPx)) return;
+        if (!Win32Interop.GetWindowRect(_hwnd, out _dragStartWinRect)) return;
+
+        _dragTargetScreen = _app.WindowMonitorService.ResolveTargetScreen(_app.ConfigService.Current);
+        _isDraggingWindow = true;
+        _hitTestTimer.Interval = TimeSpan.FromMilliseconds(8);
+    }
+
+    private void HandleActiveWindowDragTick()
+    {
+        bool leftDown = (Win32Interop.GetAsyncKeyState(Win32Interop.VK_LBUTTON) & 0x8000) != 0;
+        if (!Win32Interop.GetCursorPos(out var cur))
+        {
+            FinishWindowDrag();
+            return;
+        }
+
+        var screen = _app.ConfigService.Current.MonitorMode == "follow"
+            ? Screen.FromPoint(new System.Drawing.Point(cur.X, cur.Y))
+            : (_dragTargetScreen ?? _app.WindowMonitorService.ResolveTargetScreen(_app.ConfigService.Current));
+
+        int dx = cur.X - _dragStartCursorPx.X;
+        int dy = cur.Y - _dragStartCursorPx.Y;
+
+        int winW = _dragStartWinRect.Width;
+        int winH = _dragStartWinRect.Height;
+        int targetX = _dragStartWinRect.Left + dx;
+        int targetY = _dragStartWinRect.Top + dy;
+
+        var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this);
+        double sx = dpi.DpiScaleX;
+        double sy = dpi.DpiScaleY;
+
+        // Magnetic snap to horizontal center (±14px) and top edge (±12px)
+        int centerWinX = screen.Bounds.Left + (screen.Bounds.Width - winW) / 2;
+        if (Math.Abs(targetX - centerWinX) <= (int)Math.Round(14 * sx))
+        {
+            targetX = centerWinX;
+        }
+        if (Math.Abs(targetY - screen.Bounds.Top) <= (int)Math.Round(12 * sy))
+        {
+            targetY = screen.Bounds.Top;
+        }
+
+        // Clamp so the visible pill stays cleanly inside the monitor bounds
+        int pillLeftPx = (int)Math.Round(_pillBoundsDip.X * sx);
+        int pillRightPx = (int)Math.Round(_pillBoundsDip.Right * sx);
+        int pillBottomPx = (int)Math.Round(_pillBoundsDip.Bottom * sy);
+
+        int minWinX = screen.Bounds.Left + 6 - pillLeftPx;
+        int maxWinX = screen.Bounds.Right - 6 - pillRightPx;
+        int minWinY = screen.Bounds.Top;
+        int maxWinY = screen.Bounds.Bottom - 8 - Math.Max(40, pillBottomPx);
+
+        targetX = Math.Clamp(targetX, minWinX, Math.Max(minWinX, maxWinX));
+        targetY = Math.Clamp(targetY, minWinY, Math.Max(minWinY, maxWinY));
+
+        Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST, targetX, targetY, 0, 0,
+            Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE);
+        _lastWinPosPx = (targetX, targetY, winW, winH);
+
+        if (!leftDown)
+        {
+            FinishWindowDrag(screen, targetX, targetY, winW, sx, sy);
+        }
+    }
+
+    private void FinishWindowDrag(Screen? screen = null, int? finalX = null, int? finalY = null, int? winW = null, double sx = 1.0, double sy = 1.0)
+    {
+        _isDraggingWindow = false;
+        _hitTestTimer.Interval = TimeSpan.FromMilliseconds(24);
+
+        if (screen != null && finalX.HasValue && finalY.HasValue && winW.HasValue)
+        {
+            int centerWinX = screen.Bounds.Left + (screen.Bounds.Width - winW.Value) / 2;
+            int offsetXDip = (int)Math.Round((finalX.Value - centerWinX) / sx);
+            int offsetYDip = Math.Max(0, (int)Math.Round((finalY.Value - screen.Bounds.Top) / sy));
+
+            var cur = _app.ConfigService.Current;
+            if (cur.OffsetX != offsetXDip || cur.OffsetY != offsetYDip)
+            {
+                var copy = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(cur))!;
+                copy.OffsetX = offsetXDip;
+                copy.OffsetY = offsetYDip;
+                _app.ConfigService.Update(copy);
+            }
+        }
+
+        PostEvent("window:dragEnd", new { });
     }
 
     private void ApplyEmptyRegion()
@@ -268,10 +373,13 @@ public partial class IslandWindow : Window
 
     private void PositionOnTargetMonitor(bool force, Screen? preResolved = null)
     {
+        if (_isDraggingWindow) return;
         try
         {
-            var screen = preResolved ?? _app.WindowMonitorService.ResolveTargetScreen(_app.ConfigService.Current);
-            if (!force && string.Equals(screen.DeviceName, _currentScreenDevice, StringComparison.OrdinalIgnoreCase))
+            var cfg = _app.ConfigService.Current;
+            var screen = preResolved ?? _app.WindowMonitorService.ResolveTargetScreen(cfg);
+            bool screenChanged = !string.Equals(screen.DeviceName, _currentScreenDevice, StringComparison.OrdinalIgnoreCase);
+            if (!force && !screenChanged)
                 return;
 
             _currentScreenDevice = screen.DeviceName;
@@ -285,13 +393,29 @@ public partial class IslandWindow : Window
 
             int physW = (int)Math.Round(Width * scaleX);
             int physH = (int)Math.Round(Height * scaleY);
-            int physX = screen.Bounds.Left + (screen.Bounds.Width - physW) / 2;
-            int physY = screen.Bounds.Top;
+            int centerWinX = screen.Bounds.Left + (screen.Bounds.Width - physW) / 2;
+            int physX = centerWinX + (int)Math.Round(cfg.OffsetX * scaleX);
+            int physY = screen.Bounds.Top + (int)Math.Round(Math.Max(0, cfg.OffsetY) * scaleY);
 
-            if (_hwnd != IntPtr.Zero)
+            // Auto-keep the active pill/expanded panel 100% inside the monitor without slicing at edges
+            int pillLeftPx = (int)Math.Round(_pillBoundsDip.X * scaleX);
+            int pillRightPx = (int)Math.Round(_pillBoundsDip.Right * scaleX);
+            int pillBottomPx = (int)Math.Round(_pillBoundsDip.Bottom * scaleY);
+
+            int minWinX = screen.Bounds.Left + 6 - pillLeftPx;
+            int maxWinX = screen.Bounds.Right - 6 - pillRightPx;
+            int minWinY = screen.Bounds.Top;
+            int maxWinY = screen.Bounds.Bottom - 8 - Math.Max(40, pillBottomPx);
+
+            physX = Math.Clamp(physX, minWinX, Math.Max(minWinX, maxWinX));
+            physY = Math.Clamp(physY, minWinY, Math.Max(minWinY, maxWinY));
+
+            var nextPos = (physX, physY, physW, physH);
+            if (_hwnd != IntPtr.Zero && (force || nextPos != _lastWinPosPx))
             {
+                _lastWinPosPx = nextPos;
                 Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST, physX, physY, physW, physH, Win32Interop.SWP_NOACTIVATE);
-                UpdateWindowRegion(force: true);
+                UpdateWindowRegion(force: screenChanged);
             }
         }
         catch { }
@@ -383,6 +507,27 @@ public partial class IslandWindow : Window
                 }
                 break;
 
+            case "window:startDrag":
+                StartWindowDrag();
+                break;
+
+            case "window:resetPosition":
+                {
+                    var cur = _app.ConfigService.Current;
+                    var copy = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(cur))!;
+                    copy.OffsetX = 0;
+                    copy.OffsetY = 0;
+                    _app.ConfigService.Update(copy);
+                    _app.SystemHudService.Emit(new HudEventDto
+                    {
+                        Kind = "info",
+                        Title = "已重置到顶部居中",
+                        Accent = "#38bdf8",
+                        DurationMs = 1500
+                    });
+                }
+                break;
+
             case "ui:bounds":
                 if (env.Payload.HasValue)
                 {
@@ -391,6 +536,10 @@ public partial class IslandWindow : Window
                     {
                         _pillBoundsDip = new Rect(b.X, b.Y, b.Width, b.Height);
                         _pillRadiusDip = b.Radius > 0 ? b.Radius : Math.Min(b.Width, b.Height) / 2.0;
+                        if (!_isDraggingWindow && (_app.ConfigService.Current.OffsetX != 0 || _app.ConfigService.Current.OffsetY != 0))
+                        {
+                            PositionOnTargetMonitor(force: true);
+                        }
                         UpdateWindowRegion(force: false);
                         if (_interactiveFocus != b.InteractiveFocus)
                         {

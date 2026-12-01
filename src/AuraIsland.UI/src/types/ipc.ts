@@ -4,6 +4,9 @@ export interface AppConfig {
   cornerRadius: number;
   scale: number;
   topOffset: number;
+  offsetX: number;
+  offsetY: number;
+  lockPosition: boolean;
   idleMetric: 'none' | 'net' | 'cpu' | 'ram';
   triggerMode: 'hover' | 'click';
   hoverDelayMs: number;
@@ -150,6 +153,9 @@ export const DEFAULT_CONFIG: AppConfig = {
   cornerRadius: 24,
   scale: 1.0,
   topOffset: 8,
+  offsetX: 0,
+  offsetY: 0,
+  lockPosition: false,
   idleMetric: 'net',
   triggerMode: 'hover',
   hoverDelayMs: 200,

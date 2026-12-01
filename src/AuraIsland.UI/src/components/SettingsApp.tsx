@@ -279,6 +279,32 @@ export function SettingsApp() {
               )}
 
               <ToggleRow
+                label="锁定位置（禁止拖动）"
+                desc="关闭后可按住紧凑胶囊或展开顶栏自由拖动到屏幕任意位置，自动磁吸居中"
+                checked={config.lockPosition ?? false}
+                onChange={(v) => patch('lockPosition', v)}
+              />
+              <div className="flex items-center justify-between border-t border-slate-100 pt-3">
+                <div>
+                  <div className="text-[13px] font-semibold text-slate-800">当前位置偏移</div>
+                  <div className="text-[11.5px] text-slate-500">
+                    水平 X: {config.offsetX ?? 0}px · 垂直 Y: {config.offsetY ?? 0}px
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    const next = { ...config, offsetX: 0, offsetY: 0 };
+                    setConfig(next);
+                    postToHost('config:save', next);
+                  }}
+                  disabled={(config.offsetX ?? 0) === 0 && (config.offsetY ?? 0) === 0}
+                  className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-45"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  重置顶部居中
+                </button>
+              </div>
+              <ToggleRow
                 label="胶囊滚轮调音量"
                 desc="鼠标停在紧凑胶囊上滚动滚轮直接调节系统音量"
                 checked={config.scrollVolume}

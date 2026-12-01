@@ -19,6 +19,15 @@ public sealed class AppConfig
     [JsonPropertyName("topOffset")]
     public int TopOffset { get; set; } = 8;
 
+    [JsonPropertyName("offsetX")]
+    public int OffsetX { get; set; } = 0;
+
+    [JsonPropertyName("offsetY")]
+    public int OffsetY { get; set; } = 0;
+
+    [JsonPropertyName("lockPosition")]
+    public bool LockPosition { get; set; } = false;
+
     [JsonPropertyName("idleMetric")]
     public string IdleMetric { get; set; } = "net"; // none | net | cpu | ram
 
