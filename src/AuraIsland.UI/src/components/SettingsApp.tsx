@@ -66,7 +66,7 @@ export function SettingsApp() {
             </div>
             <div>
               <div className="text-[14.5px] font-bold tracking-tight text-slate-900">Cloudlet</div>
-              <div className="text-[10.5px] font-medium text-slate-400">云檐 · v1.0.0</div>
+              <div className="text-[10.5px] font-medium text-slate-400">云檐 · v1.1.0</div>
             </div>
           </div>
 

@@ -11,7 +11,7 @@
     <RootNamespace>AuraIsland.Host</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>Cloudlet</Product>
     <Description>Cloudlet（云檐）Windows 顶部灵动悬浮伴侣</Description>
     <ApplicationIcon>Assets\AuraIsland.ico</ApplicationIcon>
