@@ -14,6 +14,10 @@
 
 *Built for desktop enthusiasts: bright frosted glass aesthetics, fluid spring physics, and **100% zero conflict** with **Start11**, **Wallpaper Engine**, and game anti-cheat.*
 
+<br />
+
+<img src="./docs/screenshots/hero-showcase.png" alt="Cloudlet Hero & Themes Showcase" width="100%" />
+
 </div>
 
 ---
@@ -34,6 +38,20 @@
 3. **Hardware Telemetry**: Pastel-glass CPU, GPU (user-mode NVML temp & load), RAM, and real-time Up/Down network throughput with adaptive polling cadence.
 4. **Smart Hybrid File Shelf**: Local files stored as zero-copy path references with native Windows Shell thumbnails; clipboard screenshots/text snippets cached cleanly in temp storage; **1-click paste from clipboard** and **single or batch native OLE drag-out** into any Windows app.
 5. **Productivity Tools**: Pomodoro/Countdown timer (with compact badge & quick stop), Clipboard History drawer (last 30 text/image items, search, pin, privacy pause), and Quick Notes/Todo. Every module can be toggled independently.
+
+<div align="center">
+  <img src="./docs/screenshots/modules-grid.png" alt="Cloudlet Core Modules Showcase" width="100%" />
+  <br />
+  <sub>Hardware Telemetry · Smart File Shelf · Productivity Tools · Dynamic System HUDs</sub>
+</div>
+
+### 🎨 Bright Fluent Settings Studio
+
+<div align="center">
+  <img src="./docs/screenshots/settings-studio.png" alt="Cloudlet Settings Studio" width="92%" />
+  <br />
+  <sub>5 live themes (Pearl / Fluent Ice Glass / Aurora Mist / System Adaptive / Obsidian OLED)</sub>
+</div>
 
 ---
 

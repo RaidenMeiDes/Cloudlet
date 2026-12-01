@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { DynamicIsland } from './components/DynamicIsland';
 import { SettingsApp } from './components/SettingsApp';
+import { ShowcaseGallery } from './components/ShowcaseGallery';
 
 export default function App() {
   const [hash, setHash] = useState(() => window.location.hash || '#/');
@@ -13,6 +14,10 @@ export default function App() {
 
   if (hash.startsWith('#/settings')) {
     return <SettingsApp />;
+  }
+
+  if (hash.startsWith('#/showcase')) {
+    return <ShowcaseGallery hash={hash} />;
   }
 
   return <DynamicIsland />;
