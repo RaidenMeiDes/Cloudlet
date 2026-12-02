@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media.Imaging;
 using AuraIsland.Host.Models;
@@ -11,15 +12,39 @@ namespace AuraIsland.Host.Services;
 public sealed class ClipboardService : IDisposable
 {
     private const int MaxItems = 30;
+    private const string FormatExcludeMonitor = "ExcludeClipboardContentFromMonitorProcessing";
+    private const string FormatCanIncludeHistory = "CanIncludeInClipboardHistory";
+    private const string FormatViewerIgnore = "Clipboard Viewer Ignore";
+
     private readonly List<ClipboardItemDto> _items = new();
+    private readonly Dictionary<string, string> _imageFilePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
+    private readonly string _imageCacheDir;
     private IntPtr _hwnd;
     private bool _listening;
-    private bool _enabled = true;
-    private bool _paused;
-    private bool _ignoreNext;
+    private volatile bool _enabled = true;
+    private volatile bool _paused;
+    private uint _lastSelfSequenceNumber;
+    private bool _hasSelfSequenceNumber;
 
     public event Action<List<ClipboardItemDto>>? ClipboardChanged;
+
+    public ClipboardService(ConfigService? configService = null)
+    {
+        string baseDir = configService?.LocalCacheDir
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Cloudlet");
+        _imageCacheDir = Path.Combine(baseDir, "ClipboardCache");
+        try
+        {
+            Directory.CreateDirectory(_imageCacheDir);
+            // Clean up any leftover temp images from an abnormal prior exit
+            foreach (var file in Directory.GetFiles(_imageCacheDir))
+            {
+                TryDeleteFile(file);
+            }
+        }
+        catch { }
+    }
 
     public void Configure(bool enabled, bool paused)
     {
@@ -39,9 +64,10 @@ public sealed class ClipboardService : IDisposable
         if (msg != Win32Interop.WM_CLIPBOARDUPDATE) return false;
         if (!_enabled || _paused) return true;
 
-        if (_ignoreNext)
+        uint seq = Win32Interop.GetClipboardSequenceNumber();
+        if (_hasSelfSequenceNumber && seq == _lastSelfSequenceNumber)
         {
-            _ignoreNext = false;
+            _hasSelfSequenceNumber = false;
             return true;
         }
 
@@ -73,16 +99,53 @@ public sealed class ClipboardService : IDisposable
         lock (_lock) { return _items.ToList(); }
     }
 
+    private static bool IsExcludedFromMonitoring()
+    {
+        try
+        {
+            var dataObj = System.Windows.Clipboard.GetDataObject();
+            if (dataObj == null) return false;
+
+            if (dataObj.GetDataPresent(FormatExcludeMonitor, autoConvert: false) ||
+                dataObj.GetDataPresent(FormatViewerIgnore, autoConvert: false))
+            {
+                return true;
+            }
+
+            if (dataObj.GetDataPresent(FormatCanIncludeHistory, autoConvert: false))
+            {
+                var raw = dataObj.GetData(FormatCanIncludeHistory, autoConvert: false);
+                if (raw is MemoryStream ms)
+                {
+                    if (ms.Length > 0 && ms.ToArray()[0] == 0) return true;
+                }
+                else if (raw is byte[] bytes)
+                {
+                    if (bytes.Length > 0 && bytes[0] == 0) return true;
+                }
+                else if (raw is int iVal && iVal == 0)
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private bool TryCaptureCurrentClipboard()
     {
         try
         {
+            if (IsExcludedFromMonitoring()) return true;
+
             if (System.Windows.Clipboard.ContainsText())
             {
                 string text = System.Windows.Clipboard.GetText();
                 if (string.IsNullOrWhiteSpace(text)) return true;
                 if (text.Length > 4000) text = text[..4000];
 
+                List<string> evictedFiles;
                 lock (_lock)
                 {
                     var existing = _items.FirstOrDefault(x => x.Kind == "text" && x.Text == text);
@@ -100,9 +163,10 @@ public sealed class ClipboardService : IDisposable
                             Text = text
                         });
                     }
-                    Trim();
+                    evictedFiles = TrimLocked();
                 }
 
+                DeleteFiles(evictedFiles);
                 ClipboardChanged?.Invoke(GetItems());
                 return true;
             }
@@ -113,15 +177,26 @@ public sealed class ClipboardService : IDisposable
                 string? b64 = EncodeBitmapSourceThumbnail(img, 240);
                 if (string.IsNullOrEmpty(b64)) return true;
 
+                var item = new ClipboardItemDto
+                {
+                    Kind = "image",
+                    ImageBase64 = b64
+                };
+
+                string? cachedFullPath = SaveFullImageToCache(img, item.Id);
+
+                List<string> evictedFiles;
                 lock (_lock)
                 {
-                    InsertSorted(new ClipboardItemDto
+                    if (!string.IsNullOrEmpty(cachedFullPath))
                     {
-                        Kind = "image",
-                        ImageBase64 = b64
-                    });
-                    Trim();
+                        _imageFilePaths[item.Id] = cachedFullPath;
+                    }
+                    InsertSorted(item);
+                    evictedFiles = TrimLocked();
                 }
+
+                DeleteFiles(evictedFiles);
                 ClipboardChanged?.Invoke(GetItems());
                 return true;
             }
@@ -136,36 +211,102 @@ public sealed class ClipboardService : IDisposable
     public void CopyItemToClipboard(string id)
     {
         ClipboardItemDto? item;
-        lock (_lock) { item = _items.FirstOrDefault(x => x.Id == id); }
+        string? cachedPath = null;
+        lock (_lock)
+        {
+            item = _items.FirstOrDefault(x => x.Id == id);
+            if (item != null)
+            {
+                _imageFilePaths.TryGetValue(item.Id, out cachedPath);
+            }
+        }
         if (item == null) return;
 
+        BitmapImage? imageToSet = null;
+        if (item.Kind == "image")
+        {
+            imageToSet = LoadFullOrThumbnailImage(cachedPath, item.ImageBase64);
+            if (imageToSet == null) return;
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                if (item.Kind == "text" && item.Text != null)
+                {
+                    System.Windows.Clipboard.SetText(item.Text);
+                }
+                else if (imageToSet != null)
+                {
+                    System.Windows.Clipboard.SetImage(imageToSet);
+                }
+                _lastSelfSequenceNumber = Win32Interop.GetClipboardSequenceNumber();
+                _hasSelfSequenceNumber = true;
+                return;
+            }
+            catch (COMException) when (attempt < 2)
+            {
+                Thread.Sleep(30);
+            }
+            catch
+            {
+                return;
+            }
+        }
+    }
+
+    private static BitmapImage? LoadFullOrThumbnailImage(string? cachedPath, string? fallbackDataUrl)
+    {
         try
         {
-            _ignoreNext = true;
-            if (item.Kind == "text" && item.Text != null)
+            if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath))
             {
-                System.Windows.Clipboard.SetText(item.Text);
+                var bytes = File.ReadAllBytes(cachedPath);
+                return DecodeBitmapImage(bytes);
             }
-            else if (item.Kind == "image" && !string.IsNullOrEmpty(item.ImageBase64))
+
+            if (!string.IsNullOrEmpty(fallbackDataUrl))
             {
-                int idx = item.ImageBase64.IndexOf(',');
+                int idx = fallbackDataUrl.IndexOf(',');
                 if (idx >= 0)
                 {
-                    byte[] bytes = Convert.FromBase64String(item.ImageBase64[(idx + 1)..]);
-                    using var ms = new MemoryStream(bytes);
-                    var bmp = new BitmapImage();
-                    bmp.BeginInit();
-                    bmp.CacheOption = BitmapCacheOption.OnLoad;
-                    bmp.StreamSource = ms;
-                    bmp.EndInit();
-                    bmp.Freeze();
-                    System.Windows.Clipboard.SetImage(bmp);
+                    var bytes = Convert.FromBase64String(fallbackDataUrl[(idx + 1)..]);
+                    return DecodeBitmapImage(bytes);
                 }
             }
         }
+        catch { }
+        return null;
+    }
+
+    private static BitmapImage DecodeBitmapImage(byte[] bytes)
+    {
+        using var ms = new MemoryStream(bytes);
+        var bmp = new BitmapImage();
+        bmp.BeginInit();
+        bmp.CacheOption = BitmapCacheOption.OnLoad;
+        bmp.StreamSource = ms;
+        bmp.EndInit();
+        bmp.Freeze();
+        return bmp;
+    }
+
+    private string? SaveFullImageToCache(BitmapSource source, string itemId)
+    {
+        try
+        {
+            Directory.CreateDirectory(_imageCacheDir);
+            string fullPath = Path.Combine(_imageCacheDir, $"clip_{itemId}.png");
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(source));
+            using var fs = File.Create(fullPath);
+            encoder.Save(fs);
+            return fullPath;
+        }
         catch
         {
-            _ignoreNext = false;
+            return null;
         }
     }
 
@@ -187,20 +328,41 @@ public sealed class ClipboardService : IDisposable
 
     public void Delete(string id)
     {
+        string? fileToDelete = null;
         lock (_lock)
         {
             _items.RemoveAll(x => x.Id == id);
+            if (_imageFilePaths.Remove(id, out var path))
+            {
+                fileToDelete = path;
+            }
         }
+        if (fileToDelete != null) TryDeleteFile(fileToDelete);
         ClipboardChanged?.Invoke(GetItems());
     }
 
     public void Clear(bool keepPinned = true)
     {
+        var filesToDelete = new List<string>();
         lock (_lock)
         {
-            if (keepPinned) _items.RemoveAll(x => !x.Pinned);
-            else _items.Clear();
+            if (keepPinned)
+            {
+                foreach (var item in _items.Where(x => !x.Pinned))
+                {
+                    if (_imageFilePaths.Remove(item.Id, out var path))
+                        filesToDelete.Add(path);
+                }
+                _items.RemoveAll(x => !x.Pinned);
+            }
+            else
+            {
+                filesToDelete.AddRange(_imageFilePaths.Values);
+                _imageFilePaths.Clear();
+                _items.Clear();
+            }
         }
+        DeleteFiles(filesToDelete);
         ClipboardChanged?.Invoke(GetItems());
     }
 
@@ -211,14 +373,34 @@ public sealed class ClipboardService : IDisposable
         else _items.Insert(insertIdx, item);
     }
 
-    private void Trim()
+    private List<string> TrimLocked()
     {
+        var filesToDelete = new List<string>();
         while (_items.Count > MaxItems)
         {
             int lastUnpinned = _items.FindLastIndex(x => !x.Pinned);
-            if (lastUnpinned >= 0) _items.RemoveAt(lastUnpinned);
+            if (lastUnpinned >= 0)
+            {
+                var evicted = _items[lastUnpinned];
+                _items.RemoveAt(lastUnpinned);
+                if (_imageFilePaths.Remove(evicted.Id, out var path))
+                {
+                    filesToDelete.Add(path);
+                }
+            }
             else break;
         }
+        return filesToDelete;
+    }
+
+    private static void DeleteFiles(IEnumerable<string> paths)
+    {
+        foreach (var p in paths) TryDeleteFile(p);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
     private static string? EncodeBitmapSourceThumbnail(BitmapSource source, int maxWidth)
@@ -257,5 +439,13 @@ public sealed class ClipboardService : IDisposable
             Win32Interop.RemoveClipboardFormatListener(_hwnd);
             _listening = false;
         }
+
+        List<string> files;
+        lock (_lock)
+        {
+            files = _imageFilePaths.Values.ToList();
+            _imageFilePaths.Clear();
+        }
+        DeleteFiles(files);
     }
 }

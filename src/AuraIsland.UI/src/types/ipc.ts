@@ -65,6 +65,12 @@ export interface MediaState {
   canSkipPrev: boolean;
 }
 
+export interface MediaTimelineUpdate {
+  positionSec: number;
+  durationSec: number;
+  isPlaying: boolean;
+}
+
 export interface HudEvent {
   id: string;
   kind: 'volume' | 'brightness' | 'bluetooth' | 'caps' | 'ime' | 'power' | 'timer' | 'info';

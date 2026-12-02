@@ -96,4 +96,40 @@ public sealed class AppConfig
 
     [JsonPropertyName("language")]
     public string Language { get; set; } = "zh-CN";
+
+    public AppConfig Sanitize()
+    {
+        if (Theme is not ("pearl" or "aurora" or "glass" or "oled" or "adaptive"))
+            Theme = "pearl";
+
+        Opacity = double.IsFinite(Opacity) ? Math.Clamp(Opacity, 0.55, 1.0) : 0.94;
+        CornerRadius = Math.Clamp(CornerRadius, 14, 34);
+        Scale = double.IsFinite(Scale) ? Math.Clamp(Scale, 0.85, 1.20) : 1.0;
+        TopOffset = Math.Clamp(TopOffset, 2, 24);
+        OffsetX = Math.Clamp(OffsetX, -4000, 4000);
+        OffsetY = Math.Clamp(OffsetY, 0, 2500);
+
+        if (IdleMetric is not ("none" or "net" or "cpu" or "ram"))
+            IdleMetric = "net";
+
+        if (TriggerMode is not ("hover" or "click"))
+            TriggerMode = "hover";
+
+        HoverDelayMs = Math.Clamp(HoverDelayMs, 40, 1000);
+
+        if (MonitorMode is not ("primary" or "follow" or "specific"))
+            MonitorMode = "primary";
+
+        MonitorDeviceName ??= string.Empty;
+
+        if (string.IsNullOrWhiteSpace(Hotkey))
+            Hotkey = "Alt+Space";
+        else
+            Hotkey = Hotkey.Trim();
+
+        if (string.IsNullOrWhiteSpace(Language))
+            Language = "zh-CN";
+
+        return this;
+    }
 }

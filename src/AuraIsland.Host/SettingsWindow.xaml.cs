@@ -25,6 +25,7 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         WebView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 244, 247, 252);
         Loaded += OnLoaded;
+        Closed += OnClosed;
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -47,16 +48,34 @@ public partial class SettingsWindow : Window
                     CoreWebView2HostResourceAccessKind.Allow);
             }
 
+            core.NewWindowRequested += OnNewWindowRequested;
+            core.NavigationStarting += OnNavigationStarting;
             core.WebMessageReceived += OnWebMessageReceived;
-            core.NavigationCompleted += (_, _) =>
-            {
-                _ready = true;
-                PushInitialData();
-            };
+            core.NavigationCompleted += OnNavigationCompleted;
 
             core.Navigate(_app.ResolveUiUrl("#/settings"));
         }
         catch { }
+    }
+
+    private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+    }
+
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        if (!_app.IsAllowedUiOrigin(e.Uri))
+        {
+            e.Cancel = true;
+        }
+    }
+
+    private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess) return;
+        _ready = true;
+        PushInitialData();
     }
 
     public void PushConfig(AppConfig cfg)
@@ -66,17 +85,21 @@ public partial class SettingsWindow : Window
 
     private void PushInitialData()
     {
+        var ver = typeof(App).Assembly.GetName().Version;
+        string versionStr = ver != null ? $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "1.1.0";
         PostEvent("settings:init", new
         {
             config = _app.ConfigService.Current,
             monitors = _app.WindowMonitorService.GetMonitors(),
             isElevated = ConfigService.IsElevated(),
-            hardware = _app.HardwareService.Current
+            hardware = _app.HardwareService.Current,
+            version = versionStr
         });
     }
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (!_app.IsAllowedUiOrigin(e.Source)) return;
         try
         {
             var env = JsonSerializer.Deserialize<IpcEnvelope>(e.WebMessageAsJson, JsonOptions);
@@ -135,10 +158,29 @@ public partial class SettingsWindow : Window
         {
             try
             {
-                if (WebView.CoreWebView2 == null) return;
+                if (!_ready || WebView.CoreWebView2 == null) return;
                 WebView.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { type, payload }, JsonOptions));
             }
             catch { }
         });
+    }
+
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        _ready = false;
+        try
+        {
+            var core = WebView.CoreWebView2;
+            if (core != null)
+            {
+                core.NewWindowRequested -= OnNewWindowRequested;
+                core.NavigationStarting -= OnNavigationStarting;
+                core.WebMessageReceived -= OnWebMessageReceived;
+                core.NavigationCompleted -= OnNavigationCompleted;
+            }
+        }
+        catch { }
+
+        try { WebView.Dispose(); } catch { }
     }
 }

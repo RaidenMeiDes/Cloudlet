@@ -71,8 +71,7 @@ public sealed class NotesService
     {
         try
         {
-            if (!File.Exists(_notesPath)) return;
-            var loaded = JsonSerializer.Deserialize<List<NoteItemDto>>(File.ReadAllText(_notesPath), JsonOptions);
+            var loaded = AtomicFileStore.ReadJsonWithFallback<List<NoteItemDto>>(_notesPath, JsonOptions);
             if (loaded != null)
             {
                 lock (_lock)
@@ -91,7 +90,7 @@ public sealed class NotesService
         {
             List<NoteItemDto> snap;
             lock (_lock) { snap = _notes.ToList(); }
-            File.WriteAllText(_notesPath, JsonSerializer.Serialize(snap, JsonOptions));
+            AtomicFileStore.WriteTextAtomic(_notesPath, JsonSerializer.Serialize(snap, JsonOptions));
             NotesChanged?.Invoke(snap);
         }
         catch { }

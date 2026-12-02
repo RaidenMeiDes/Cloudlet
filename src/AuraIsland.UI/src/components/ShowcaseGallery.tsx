@@ -105,7 +105,7 @@ const DEMO_CLIPBOARD: ClipboardItem[] = [
 ];
 
 const DEMO_NOTES: NoteItem[] = [
-  { id: 'n1', text: '发布 Cloudlet v1.0.0 到 GitHub', done: true, createdAt: Date.now() },
+  { id: 'n1', text: '发布 Cloudlet v1.1.0 到 GitHub', done: true, createdAt: Date.now() },
   { id: 'n2', text: '补充晨光云白与极光柔雾预览截图', done: false, createdAt: Date.now() },
 ];
 
@@ -299,7 +299,7 @@ export function ShowcaseGallery({ hash }: { hash: string }) {
             <CompactPill
               config={{ ...DEFAULT_CONFIG, theme: 'pearl' }}
               media={DEMO_MEDIA}
-              spectrum={DEMO_SPECTRUM}
+              staticSpectrum={DEMO_SPECTRUM}
               hardware={DEMO_HARDWARE}
               pomodoro={{ ...DEMO_POMODORO, running: false }}
               isLight={true}
@@ -314,7 +314,7 @@ export function ShowcaseGallery({ hash }: { hash: string }) {
             <CompactPill
               config={{ ...DEFAULT_CONFIG, theme: 'glass' }}
               media={{ ...DEMO_MEDIA, hasMedia: false, isPlaying: false }}
-              spectrum={[]}
+              staticSpectrum={[]}
               hardware={DEMO_HARDWARE}
               pomodoro={{ ...DEMO_POMODORO, running: false }}
               isLight={true}
@@ -329,7 +329,7 @@ export function ShowcaseGallery({ hash }: { hash: string }) {
             <CompactPill
               config={{ ...DEFAULT_CONFIG, theme: 'aurora' }}
               media={{ ...DEMO_MEDIA, hasMedia: false, isPlaying: false }}
-              spectrum={[]}
+              staticSpectrum={[]}
               hardware={DEMO_HARDWARE}
               pomodoro={DEMO_POMODORO}
               isLight={false}
@@ -343,7 +343,7 @@ export function ShowcaseGallery({ hash }: { hash: string }) {
       {/* Center hero: Expanded Pearl Media + Aurora Monitor side-by-side */}
       <div className="relative z-10 flex items-center justify-center gap-7">
         <ExpandedChrome activeTab="media" isLight={true} surface={PEARL_SURFACE}>
-          <MediaPanel config={DEFAULT_CONFIG} media={DEMO_MEDIA} spectrum={DEMO_SPECTRUM} isLight={true} />
+          <MediaPanel config={DEFAULT_CONFIG} media={DEMO_MEDIA} staticSpectrum={DEMO_SPECTRUM} isLight={true} />
         </ExpandedChrome>
 
         <ExpandedChrome activeTab="monitor" isLight={false} surface={AURORA_SURFACE}>

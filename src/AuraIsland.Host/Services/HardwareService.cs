@@ -9,12 +9,19 @@ namespace AuraIsland.Host.Services;
 
 public sealed class HardwareService : IDisposable
 {
+    private static readonly bool IsProcessElevated = ConfigService.IsElevated();
+
+    private readonly object _sensorLock = new();
     private readonly System.Threading.Timer _timer;
     private readonly NvmlInterop _nvml;
     private Computer? _lhmComputer;
-    private bool _enabled = true;
+    private volatile bool _enabled = true;
+    private bool _started;
+    private bool _expandedOnMonitor;
+    private bool _needsIdleMetric = true;
     private bool _adminSensorsEnabled;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int _sampling;
     private int _currentIntervalMs = 1500;
 
     private ulong _prevIdleTime;
@@ -38,39 +45,67 @@ public sealed class HardwareService : IDisposable
 
     public void Configure(bool enabled, bool enableAdminSensors)
     {
-        _enabled = enabled;
-        bool wantAdmin = enabled && enableAdminSensors && ConfigService.IsElevated();
-        if (wantAdmin != _adminSensorsEnabled)
+        lock (_sensorLock)
         {
-            _adminSensorsEnabled = wantAdmin;
-            if (wantAdmin)
+            if (_disposed) return;
+
+            _enabled = enabled;
+            bool wantAdmin = enabled && enableAdminSensors && IsProcessElevated;
+            if (wantAdmin != _adminSensorsEnabled)
             {
-                TryInitLibreHardwareMonitor();
+                _adminSensorsEnabled = wantAdmin;
+                if (wantAdmin)
+                {
+                    TryInitLibreHardwareMonitorLocked();
+                }
+                else
+                {
+                    DisposeLibreHardwareMonitorLocked();
+                }
             }
-            else
+
+            if (_started)
             {
-                DisposeLibreHardwareMonitor();
+                ApplyTimerCadenceLocked();
             }
         }
     }
 
     public void Start()
     {
-        _timer.Change(300, _currentIntervalMs);
+        lock (_sensorLock)
+        {
+            if (_disposed) return;
+            _started = true;
+            ApplyTimerCadenceLocked(initialDelayMs: 300);
+        }
     }
 
     public void SetSamplingCadence(bool expandedOnMonitor, bool needsIdleMetric)
     {
-        if (_disposed) return;
+        lock (_sensorLock)
+        {
+            if (_disposed) return;
+            _expandedOnMonitor = expandedOnMonitor;
+            _needsIdleMetric = needsIdleMetric;
+            if (_started)
+            {
+                ApplyTimerCadenceLocked(initialDelayMs: 200);
+            }
+        }
+    }
+
+    private void ApplyTimerCadenceLocked(int initialDelayMs = 200)
+    {
         int nextInterval = !_enabled
             ? Timeout.Infinite
-            : expandedOnMonitor
+            : _expandedOnMonitor
                 ? 1000
-                : needsIdleMetric
+                : _needsIdleMetric
                     ? 2000
                     : Timeout.Infinite;
 
-        if (nextInterval == _currentIntervalMs) return;
+        if (nextInterval == _currentIntervalMs && _started && initialDelayMs != 300) return;
         _currentIntervalMs = nextInterval;
         if (nextInterval == Timeout.Infinite)
         {
@@ -78,7 +113,7 @@ public sealed class HardwareService : IDisposable
         }
         else
         {
-            _timer.Change(200, nextInterval);
+            _timer.Change(initialDelayMs, nextInterval);
         }
     }
 
@@ -97,13 +132,17 @@ public sealed class HardwareService : IDisposable
             try
             {
                 using var searcher = new ManagementObjectSearcher("SELECT Name FROM Win32_VideoController");
-                foreach (var obj in searcher.Get())
+                using var results = searcher.Get();
+                foreach (ManagementBaseObject obj in results)
                 {
-                    var name = obj["Name"]?.ToString();
-                    if (!string.IsNullOrWhiteSpace(name))
+                    using (obj)
                     {
-                        _fallbackGpuName = name;
-                        break;
+                        var name = obj["Name"]?.ToString();
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            _fallbackGpuName = name;
+                            break;
+                        }
                     }
                 }
             }
@@ -111,11 +150,11 @@ public sealed class HardwareService : IDisposable
         }
     }
 
-    private void TryInitLibreHardwareMonitor()
+    private void TryInitLibreHardwareMonitorLocked()
     {
         try
         {
-            DisposeLibreHardwareMonitor();
+            DisposeLibreHardwareMonitorLocked();
             _lhmComputer = new Computer
             {
                 IsCpuEnabled = true,
@@ -129,11 +168,11 @@ public sealed class HardwareService : IDisposable
         }
         catch
         {
-            DisposeLibreHardwareMonitor();
+            DisposeLibreHardwareMonitorLocked();
         }
     }
 
-    private void DisposeLibreHardwareMonitor()
+    private void DisposeLibreHardwareMonitorLocked()
     {
         if (_lhmComputer != null)
         {
@@ -145,6 +184,7 @@ public sealed class HardwareService : IDisposable
     private void Sample()
     {
         if (_disposed || !_enabled) return;
+        if (Interlocked.Exchange(ref _sampling, 1) != 0) return;
 
         try
         {
@@ -167,47 +207,55 @@ public sealed class HardwareService : IDisposable
             double? cpuTemp = null;
             double? gpuUsage = null;
             double? gpuTemp = null;
-            string gpuName = _nvml.IsAvailable ? _nvml.GpuName : _fallbackGpuName;
+            string gpuName;
+            bool isAdminSensorActive;
 
-            if (_nvml.IsAvailable)
+            lock (_sensorLock)
             {
-                (gpuUsage, gpuTemp) = _nvml.ReadMetrics();
-            }
+                if (_disposed || !_enabled) return;
 
-            if (_lhmComputer != null)
-            {
-                try
+                gpuName = _nvml.IsAvailable ? _nvml.GpuName : _fallbackGpuName;
+                if (_nvml.IsAvailable)
                 {
-                    foreach (var hw in _lhmComputer.Hardware)
+                    (gpuUsage, gpuTemp) = _nvml.ReadMetrics();
+                }
+
+                isAdminSensorActive = _lhmComputer != null;
+                if (_lhmComputer != null)
+                {
+                    try
                     {
-                        hw.Update();
-                        if (hw.HardwareType == HardwareType.Cpu)
+                        foreach (var hw in _lhmComputer.Hardware)
                         {
-                            var pkgTemp = hw.Sensors.FirstOrDefault(s =>
-                                s.SensorType == SensorType.Temperature &&
-                                (s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase) ||
-                                 s.Name.Contains("Tctl", StringComparison.OrdinalIgnoreCase) ||
-                                 s.Name.Contains("Average", StringComparison.OrdinalIgnoreCase)))
-                                ?? hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Temperature && s.Value.HasValue);
-                            if (pkgTemp?.Value != null) cpuTemp = pkgTemp.Value.Value;
-                        }
-                        else if (hw.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
-                        {
-                            if (string.IsNullOrWhiteSpace(gpuName)) gpuName = hw.Name;
-                            if (!gpuTemp.HasValue)
+                            hw.Update();
+                            if (hw.HardwareType == HardwareType.Cpu)
                             {
-                                var gt = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Temperature && s.Value.HasValue);
-                                if (gt?.Value != null) gpuTemp = gt.Value.Value;
+                                var pkgTemp = hw.Sensors.FirstOrDefault(s =>
+                                    s.SensorType == SensorType.Temperature &&
+                                    (s.Name.Contains("Package", StringComparison.OrdinalIgnoreCase) ||
+                                     s.Name.Contains("Tctl", StringComparison.OrdinalIgnoreCase) ||
+                                     s.Name.Contains("Average", StringComparison.OrdinalIgnoreCase)))
+                                    ?? hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Temperature && s.Value.HasValue);
+                                if (pkgTemp?.Value != null) cpuTemp = pkgTemp.Value.Value;
                             }
-                            if (!gpuUsage.HasValue)
+                            else if (hw.HardwareType is HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel)
                             {
-                                var gl = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Load && s.Name.Contains("Core", StringComparison.OrdinalIgnoreCase) && s.Value.HasValue);
-                                if (gl?.Value != null) gpuUsage = gl.Value.Value;
+                                if (string.IsNullOrWhiteSpace(gpuName)) gpuName = hw.Name;
+                                if (!gpuTemp.HasValue)
+                                {
+                                    var gt = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Temperature && s.Value.HasValue);
+                                    if (gt?.Value != null) gpuTemp = gt.Value.Value;
+                                }
+                                if (!gpuUsage.HasValue)
+                                {
+                                    var gl = hw.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Load && s.Name.Contains("Core", StringComparison.OrdinalIgnoreCase) && s.Value.HasValue);
+                                    if (gl?.Value != null) gpuUsage = gl.Value.Value;
+                                }
                             }
                         }
                     }
+                    catch { }
                 }
-                catch { }
             }
 
             Current = new HardwareStatsDto
@@ -222,13 +270,17 @@ public sealed class HardwareService : IDisposable
                 GpuTemp = gpuTemp.HasValue ? Math.Round(gpuTemp.Value, 1) : null,
                 NetDownBps = Math.Max(0, netDown),
                 NetUpBps = Math.Max(0, netUp),
-                IsAdminSensorActive = _lhmComputer != null,
-                IsElevated = ConfigService.IsElevated()
+                IsAdminSensorActive = isAdminSensorActive,
+                IsElevated = IsProcessElevated
             };
 
             StatsUpdated?.Invoke(Current);
         }
         catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _sampling, 0);
+        }
     }
 
     private (double downBps, double upBps) SampleNetworkBps()
@@ -241,7 +293,7 @@ public sealed class HardwareService : IDisposable
             {
                 if (nic.OperationalStatus != OperationalStatus.Up) continue;
                 if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
-                var stats = nic.GetIPv4Statistics();
+                var stats = nic.GetIPStatistics();
                 rx += stats.BytesReceived;
                 tx += stats.BytesSent;
             }
@@ -303,9 +355,13 @@ public sealed class HardwareService : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
+        lock (_sensorLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _nvml.Dispose();
+            DisposeLibreHardwareMonitorLocked();
+        }
         _timer.Dispose();
-        _nvml.Dispose();
-        DisposeLibreHardwareMonitor();
     }
 }

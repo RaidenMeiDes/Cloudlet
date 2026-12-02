@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { DynamicIsland } from './components/DynamicIsland';
 import { SettingsApp } from './components/SettingsApp';
-import { ShowcaseGallery } from './components/ShowcaseGallery';
+
+const ShowcaseGallery = lazy(() =>
+  import('./components/ShowcaseGallery').then((m) => ({ default: m.ShowcaseGallery }))
+);
 
 export default function App() {
   const [hash, setHash] = useState(() => window.location.hash || '#/');
@@ -17,7 +20,11 @@ export default function App() {
   }
 
   if (hash.startsWith('#/showcase')) {
-    return <ShowcaseGallery hash={hash} />;
+    return (
+      <Suspense fallback={null}>
+        <ShowcaseGallery hash={hash} />
+      </Suspense>
+    );
   }
 
   return <DynamicIsland />;

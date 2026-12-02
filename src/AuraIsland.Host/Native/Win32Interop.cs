@@ -10,6 +10,7 @@ namespace AuraIsland.Host.Native;
 public static class Win32Interop
 {
     public const int GWL_EXSTYLE = -20;
+    public const long WS_EX_TOPMOST = 0x00000008L;
     public const long WS_EX_TRANSPARENT = 0x00000020L;
     public const long WS_EX_TOOLWINDOW = 0x00000080L;
     public const long WS_EX_NOACTIVATE = 0x08000000L;
@@ -25,6 +26,9 @@ public static class Win32Interop
     public const int WM_IME_CONTROL = 0x0283;
     public const int IMC_GETCONVERSIONMODE = 0x0001;
     public const int IMC_GETOPENSTATUS = 0x0005;
+
+    public const uint SMTO_BLOCK = 0x0001;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
 
     public const int VK_LBUTTON = 0x01;
     public const int VK_CAPITAL = 0x14;
@@ -176,13 +180,23 @@ public static class Win32Interop
     public static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
 
     [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll")]
     public static extern IntPtr GetKeyboardLayout(uint idThread);
 
     [DllImport("imm32.dll")]
     public static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
 
-    [DllImport("user32.dll")]
-    public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd,
+        int Msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out IntPtr lpdwResult);
 
     [DllImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -195,21 +209,6 @@ public static class Win32Interop
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool DestroyIcon(IntPtr hIcon);
-
-    [DllImport("psapi.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool EmptyWorkingSet(IntPtr hProcess);
-
-    public static void TrimCurrentProcessWorkingSet()
-    {
-        try
-        {
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
-            using var proc = System.Diagnostics.Process.GetCurrentProcess();
-            EmptyWorkingSet(proc.Handle);
-        }
-        catch { }
-    }
 
     [DllImport("gdi32.dll")]
     public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
@@ -397,6 +396,135 @@ public static class Win32Interop
         [In, MarshalAs(UnmanagedType.LPStruct)] Guid riid,
         [Out, MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory ppv);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GDI_BITMAP
+    {
+        public int bmType;
+        public int bmWidth;
+        public int bmHeight;
+        public int bmWidthBytes;
+        public ushort bmPlanes;
+        public ushort bmBitsPixel;
+        public IntPtr bmBits;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [DllImport("gdi32.dll", EntryPoint = "GetObjectW")]
+    private static extern int GetObjectBitmap(IntPtr hObject, int nCount, out GDI_BITMAP lpObject);
+
+    [DllImport("gdi32.dll")]
+    private static extern int GetDIBits(
+        IntPtr hdc,
+        IntPtr hbmp,
+        uint uStartScan,
+        uint cScanLines,
+        byte[]? lpvBits,
+        ref BITMAPINFOHEADER lpbmi,
+        uint uUsage);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    private static Bitmap? CreateArgbBitmapFromHBitmap(IntPtr hBitmap)
+    {
+        if (GetObjectBitmap(hBitmap, Marshal.SizeOf<GDI_BITMAP>(), out var bm) == 0 ||
+            bm.bmWidth <= 0 || bm.bmHeight <= 0)
+        {
+            return null;
+        }
+
+        if (bm.bmBitsPixel != 32)
+        {
+            return Image.FromHbitmap(hBitmap);
+        }
+
+        int width = bm.bmWidth;
+        int height = bm.bmHeight;
+        var pixels = new byte[width * height * 4];
+        var bmi = new BITMAPINFOHEADER
+        {
+            biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+            biWidth = width,
+            biHeight = -height, // top-down DIB
+            biPlanes = 1,
+            biBitCount = 32,
+            biCompression = 0 // BI_RGB
+        };
+
+        IntPtr hdc = GetDC(IntPtr.Zero);
+        try
+        {
+            if (GetDIBits(hdc, hBitmap, 0, (uint)height, pixels, ref bmi, 0) == 0)
+            {
+                return Image.FromHbitmap(hBitmap);
+            }
+        }
+        finally
+        {
+            if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
+        }
+
+        bool hasAlpha = false;
+        for (int i = 3; i < pixels.Length; i += 4)
+        {
+            if (pixels[i] != 0)
+            {
+                hasAlpha = true;
+                break;
+            }
+        }
+        if (!hasAlpha)
+        {
+            for (int i = 3; i < pixels.Length; i += 4)
+            {
+                pixels[i] = 255;
+            }
+        }
+
+        var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        var rect = new Rectangle(0, 0, width, height);
+        var data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = width * 4;
+            if (data.Stride == stride)
+            {
+                Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+            }
+            else
+            {
+                for (int y = 0; y < height; y++)
+                {
+                    Marshal.Copy(pixels, y * stride, IntPtr.Add(data.Scan0, y * data.Stride), stride);
+                }
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+
+        return bmp;
+    }
+
     public static string? GetShellThumbnailBase64(string filePath, int size = 96)
     {
         try
@@ -412,7 +540,8 @@ public static class Win32Interop
                 hr = factory.GetImage(sz, SIIGBF.SIIGBF_BIGGERSIZEOK, out hBitmap);
                 if (hr != 0 || hBitmap == IntPtr.Zero) return null;
 
-                using var bmp = Image.FromHbitmap(hBitmap);
+                using var bmp = CreateArgbBitmapFromHBitmap(hBitmap);
+                if (bmp == null) return null;
                 using var ms = new MemoryStream();
                 bmp.Save(ms, ImageFormat.Png);
                 return "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());

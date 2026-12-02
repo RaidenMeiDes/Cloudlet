@@ -10,8 +10,15 @@ namespace AuraIsland.Host;
 
 public partial class App : System.Windows.Application
 {
+    private const string SingleInstanceMutexName = @"Local\Cloudlet_SingleInstance_Mutex";
     private const string WakePipeName = "Cloudlet_WakePipe_v1";
+    private const string AppOrigin = "https://app.cloudlet.local/";
+    private const long MaxLogBytes = 2 * 1024 * 1024;
+    private static readonly object LogLock = new();
+
     private Mutex? _singleInstanceMutex;
+    private bool _ownsMutex;
+    private bool _exiting;
     private CancellationTokenSource? _pipeCts;
 
     public ConfigService ConfigService { get; private set; } = null!;
@@ -48,8 +55,8 @@ public partial class App : System.Windows.Application
             args.SetObserved();
         };
 
-        _singleInstanceMutex = new Mutex(true, @"Global\Cloudlet_SingleInstance_Mutex", out bool createdNew);
-        if (!createdNew)
+        bool waitForRestart = e.Args.Any(a => string.Equals(a, "--restart-wait", StringComparison.OrdinalIgnoreCase));
+        if (!TryAcquireSingleInstanceMutex(waitForRestart))
         {
             SignalRunningInstance();
             Shutdown();
@@ -65,7 +72,7 @@ public partial class App : System.Windows.Application
         SystemHudService = new SystemHudService();
         HardwareService = new HardwareService();
         ShelfService = new ShelfService(ConfigService);
-        ClipboardService = new ClipboardService();
+        ClipboardService = new ClipboardService(ConfigService);
         NotesService = new NotesService(ConfigService);
         TrayService = new TrayAndHotkeyService();
 
@@ -121,9 +128,78 @@ public partial class App : System.Windows.Application
         AudioSpectrumService.Start();
         SystemHudService.Start();
         HardwareService.Start();
+    }
 
-        // Trim initial startup working set gently once WebView2 settles
-        _ = Task.Delay(6000).ContinueWith(_ => Win32Interop.TrimCurrentProcessWorkingSet());
+    private bool TryAcquireSingleInstanceMutex(bool waitForRestart)
+    {
+        int maxAttempts = waitForRestart ? 30 : 1;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                var mutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
+                if (createdNew)
+                {
+                    _singleInstanceMutex = mutex;
+                    _ownsMutex = true;
+                    return true;
+                }
+
+                if (waitForRestart)
+                {
+                    bool acquired = false;
+                    try
+                    {
+                        acquired = mutex.WaitOne(100);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        acquired = true;
+                    }
+
+                    if (acquired)
+                    {
+                        _singleInstanceMutex = mutex;
+                        _ownsMutex = true;
+                        return true;
+                    }
+                }
+
+                mutex.Dispose();
+                if (!waitForRestart) return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
+            catch
+            {
+                if (!waitForRestart) return false;
+                Thread.Sleep(100);
+            }
+        }
+
+        return false;
+    }
+
+    private void ReleaseSingleInstanceMutex()
+    {
+        var mutex = _singleInstanceMutex;
+        _singleInstanceMutex = null;
+        bool owned = _ownsMutex;
+        _ownsMutex = false;
+
+        if (mutex == null) return;
+        try
+        {
+            if (owned) mutex.ReleaseMutex();
+        }
+        catch { }
+        try
+        {
+            mutex.Dispose();
+        }
+        catch { }
     }
 
     private static void SignalRunningInstance()
@@ -197,7 +273,6 @@ public partial class App : System.Windows.Application
         _settingsWindow.Closed += (_, _) =>
         {
             _settingsWindow = null;
-            _ = Task.Delay(1200).ContinueWith(_ => Win32Interop.TrimCurrentProcessWorkingSet());
         };
         _settingsWindow.Show();
         _settingsWindow.Activate();
@@ -205,20 +280,58 @@ public partial class App : System.Windows.Application
 
     public void RestartAsAdminForSensors()
     {
-        if (ConfigService.RestartAsAdmin())
+        // Release single-instance mutex BEFORE launching elevated process to avoid race
+        ReleaseSingleInstanceMutex();
+        if (ConfigService.RestartAsAdmin("--restart-wait"))
         {
             ExitApplication();
         }
+        else
+        {
+            TryAcquireSingleInstanceMutex(waitForRestart: false);
+        }
+    }
+
+    public static string? GetValidatedDevUrl()
+    {
+#if DEBUG
+        var devUrl = Environment.GetEnvironmentVariable("CLOUDLET_DEV_URL");
+        if (!string.IsNullOrWhiteSpace(devUrl) &&
+            Uri.TryCreate(devUrl.Trim(), UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) &&
+            uri.IsLoopback)
+        {
+            return uri.GetLeftPart(UriPartial.Authority);
+        }
+#endif
+        return null;
+    }
+
+    public bool IsAllowedUiOrigin(string? uriString)
+    {
+        if (string.IsNullOrWhiteSpace(uriString)) return false;
+        if (uriString.StartsWith(AppOrigin, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var devOrigin = GetValidatedDevUrl();
+        if (!string.IsNullOrEmpty(devOrigin) &&
+            (string.Equals(uriString, devOrigin, StringComparison.OrdinalIgnoreCase) ||
+             uriString.StartsWith(devOrigin + "/", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public string ResolveUiUrl(string hashRoute = "")
     {
-        var devUrl = Environment.GetEnvironmentVariable("CLOUDLET_DEV_URL");
-        if (!string.IsNullOrWhiteSpace(devUrl))
+        var devOrigin = GetValidatedDevUrl();
+        if (!string.IsNullOrEmpty(devOrigin))
         {
-            return devUrl.TrimEnd('/') + "/" + hashRoute;
+            return devOrigin + "/" + hashRoute;
         }
-        return "https://app.cloudlet.local/index.html" + hashRoute;
+        return AppOrigin + "index.html" + hashRoute;
     }
 
     public string GetWwwRootPath()
@@ -236,32 +349,33 @@ public partial class App : System.Windows.Application
 
     public void ExitApplication()
     {
+        if (_exiting) return;
+        _exiting = true;
+
         try
         {
-            if (ConfigService.Current.ClearTempShelfOnExit)
-                ShelfService.CleanupTempItemsOnExit();
-            if (ConfigService.Current.ClearClipboardOnExit)
-                ClipboardService.Clear(keepPinned: false);
+            if (ConfigService?.Current.ClearTempShelfOnExit == true)
+                ShelfService?.CleanupTempItemsOnExit();
+            if (ConfigService?.Current.ClearClipboardOnExit == true)
+                ClipboardService?.Clear(keepPinned: false);
         }
         catch { }
 
         try { _pipeCts?.Cancel(); _pipeCts?.Dispose(); } catch { }
+
+        // Unregister global hotkey & clipboard listener BEFORE destroying window handles
+        try { TrayService?.Dispose(); } catch { }
+        try { ClipboardService?.Dispose(); } catch { }
+
         try { _settingsWindow?.Close(); } catch { }
         try { _islandWindow?.Close(); } catch { }
 
-        TrayService?.Dispose();
-        ClipboardService?.Dispose();
-        HardwareService?.Dispose();
-        SystemHudService?.Dispose();
-        AudioSpectrumService?.Dispose();
-        MediaService?.Dispose();
+        try { HardwareService?.Dispose(); } catch { }
+        try { SystemHudService?.Dispose(); } catch { }
+        try { AudioSpectrumService?.Dispose(); } catch { }
+        try { MediaService?.Dispose(); } catch { }
 
-        try
-        {
-            _singleInstanceMutex?.ReleaseMutex();
-            _singleInstanceMutex?.Dispose();
-        }
-        catch { }
+        ReleaseSingleInstanceMutex();
 
         Shutdown();
     }
@@ -270,10 +384,19 @@ public partial class App : System.Windows.Application
     {
         try
         {
-            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Cloudlet");
-            Directory.CreateDirectory(dir);
-            var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{source}] {ex}\r\n";
-            File.AppendAllText(Path.Combine(dir, "crash.log"), line);
+            lock (LogLock)
+            {
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Cloudlet");
+                Directory.CreateDirectory(dir);
+                var logPath = Path.Combine(dir, "crash.log");
+                if (File.Exists(logPath) && new FileInfo(logPath).Length >= MaxLogBytes)
+                {
+                    var bakPath = Path.Combine(dir, "crash.log.bak");
+                    try { File.Move(logPath, bakPath, overwrite: true); } catch { }
+                }
+                var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{source}] {ex}\r\n";
+                File.AppendAllText(logPath, line);
+            }
         }
         catch { }
     }

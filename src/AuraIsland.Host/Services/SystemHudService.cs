@@ -1,4 +1,5 @@
 using System.Management;
+using System.Windows.Threading;
 using AuraIsland.Host.Models;
 using AuraIsland.Host.Native;
 using Microsoft.Win32;
@@ -11,14 +12,17 @@ namespace AuraIsland.Host.Services;
 public sealed class SystemHudService : IMMNotificationClient, IDisposable
 {
     private readonly object _audioLock = new();
+    private readonly object _btLock = new();
     private MMDeviceEnumerator? _deviceEnumerator;
     private MMDevice? _audioDevice;
     private ManagementEventWatcher? _brightnessWatcher;
     private readonly System.Threading.Timer _pollTimer;
     private readonly System.Threading.Timer _bluetoothTimer;
 
-    private bool _enabled = true;
-    private bool _disposed;
+    private volatile bool _enabled = true;
+    private volatile bool _disposed;
+    private int _pollingKeys;
+    private int _pollingBt;
     private bool _volumeInitialized;
     private float _lastVolume = -1;
     private bool _lastMuted;
@@ -62,66 +66,93 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
 
     public void AdjustVolume(float delta)
     {
-        try
+        lock (_audioLock)
         {
-            EnsureAudioDevice();
-            if (_audioDevice?.AudioEndpointVolume == null) return;
-            float current = _audioDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
-            float next = Math.Clamp(current + delta, 0f, 1f);
-            if (_audioDevice.AudioEndpointVolume.Mute && delta > 0)
+            if (_disposed) return;
+            try
             {
-                _audioDevice.AudioEndpointVolume.Mute = false;
+                EnsureAudioDeviceLocked();
+                if (_audioDevice?.AudioEndpointVolume == null) return;
+                float current = _audioDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
+                float next = Math.Clamp(current + delta, 0f, 1f);
+                if (_audioDevice.AudioEndpointVolume.Mute && delta > 0)
+                {
+                    _audioDevice.AudioEndpointVolume.Mute = false;
+                }
+                _audioDevice.AudioEndpointVolume.MasterVolumeLevelScalar = next;
             }
-            _audioDevice.AudioEndpointVolume.MasterVolumeLevelScalar = next;
+            catch { }
         }
-        catch { }
     }
 
     public void ToggleMute()
     {
-        try
+        lock (_audioLock)
         {
-            EnsureAudioDevice();
-            if (_audioDevice?.AudioEndpointVolume == null) return;
-            _audioDevice.AudioEndpointVolume.Mute = !_audioDevice.AudioEndpointVolume.Mute;
+            if (_disposed) return;
+            try
+            {
+                EnsureAudioDeviceLocked();
+                if (_audioDevice?.AudioEndpointVolume == null) return;
+                _audioDevice.AudioEndpointVolume.Mute = !_audioDevice.AudioEndpointVolume.Mute;
+            }
+            catch { }
         }
-        catch { }
     }
 
     private void InitAudioVolumeWatcher()
     {
-        try
+        lock (_audioLock)
         {
-            _deviceEnumerator = new MMDeviceEnumerator();
-            _deviceEnumerator.RegisterEndpointNotificationCallback(this);
-            EnsureAudioDevice(forceRebind: true);
-            _volumeInitialized = true;
+            if (_disposed) return;
+            try
+            {
+                _deviceEnumerator = new MMDeviceEnumerator();
+                _deviceEnumerator.RegisterEndpointNotificationCallback(this);
+                EnsureAudioDeviceLocked(forceRebind: true);
+                _volumeInitialized = true;
+            }
+            catch { }
         }
-        catch { }
     }
 
     private void EnsureAudioDevice(bool forceRebind = false)
     {
         lock (_audioLock)
         {
-            if (_deviceEnumerator == null) return;
-            if (!forceRebind && _audioDevice != null) return;
+            EnsureAudioDeviceLocked(forceRebind);
+        }
+    }
 
-            try
+    private void EnsureAudioDeviceLocked(bool forceRebind = false)
+    {
+        if (_disposed || _deviceEnumerator == null) return;
+        if (!forceRebind && _audioDevice != null) return;
+
+        MMDevice? newDevice = null;
+        try
+        {
+            if (_audioDevice != null)
             {
-                if (_audioDevice != null)
-                {
-                    try { _audioDevice.AudioEndpointVolume.OnVolumeNotification -= OnVolumeNotification; } catch { }
-                    try { _audioDevice.Dispose(); } catch { }
-                    _audioDevice = null;
-                }
-
-                _audioDevice = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                _lastVolume = _audioDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
-                _lastMuted = _audioDevice.AudioEndpointVolume.Mute;
-                _audioDevice.AudioEndpointVolume.OnVolumeNotification += OnVolumeNotification;
+                try { _audioDevice.AudioEndpointVolume.OnVolumeNotification -= OnVolumeNotification; } catch { }
+                try { _audioDevice.Dispose(); } catch { }
+                _audioDevice = null;
             }
-            catch { }
+
+            newDevice = _deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            _lastVolume = newDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
+            _lastMuted = newDevice.AudioEndpointVolume.Mute;
+            newDevice.AudioEndpointVolume.OnVolumeNotification += OnVolumeNotification;
+            _audioDevice = newDevice;
+            newDevice = null;
+        }
+        catch
+        {
+            if (newDevice != null)
+            {
+                try { newDevice.Dispose(); } catch { }
+            }
+            _audioDevice = null;
         }
     }
 
@@ -129,7 +160,8 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
     {
         if (flow == DataFlow.Render && role == Role.Multimedia && !_disposed)
         {
-            EnsureAudioDevice(forceRebind: true);
+            // Never call Core Audio synchronously inside IMMNotificationClient callback
+            _ = Task.Run(() => EnsureAudioDevice(forceRebind: true));
         }
     }
 
@@ -192,12 +224,39 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
         }
     }
 
+    private static (bool caps, bool num) ReadLockKeyStates()
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
+        {
+            try
+            {
+                return dispatcher.Invoke(
+                    () => (
+                        (Win32Interop.GetKeyState(Win32Interop.VK_CAPITAL) & 1) != 0,
+                        (Win32Interop.GetKeyState(Win32Interop.VK_NUMLOCK) & 1) != 0
+                    ),
+                    DispatcherPriority.Background,
+                    CancellationToken.None,
+                    TimeSpan.FromMilliseconds(100));
+            }
+            catch { }
+        }
+
+        return (
+            (Win32Interop.GetKeyState(Win32Interop.VK_CAPITAL) & 1) != 0,
+            (Win32Interop.GetKeyState(Win32Interop.VK_NUMLOCK) & 1) != 0
+        );
+    }
+
     private void PollKeyAndImeState()
     {
         if (!_enabled || _disposed) return;
+        if (Interlocked.Exchange(ref _pollingKeys, 1) != 0) return;
+
         try
         {
-            bool caps = (Win32Interop.GetKeyState(Win32Interop.VK_CAPITAL) & 1) != 0;
+            var (caps, num) = ReadLockKeyStates();
             if (caps != _lastCaps)
             {
                 _lastCaps = caps;
@@ -211,7 +270,6 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
                 });
             }
 
-            bool num = (Win32Interop.GetKeyState(Win32Interop.VK_NUMLOCK) & 1) != 0;
             if (num != _lastNum)
             {
                 _lastNum = num;
@@ -231,7 +289,7 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
             {
                 uint tid = Win32Interop.GetWindowThreadProcessId(fg, out _);
                 IntPtr hkl = Win32Interop.GetKeyboardLayout(tid);
-                int langId = hkl.ToInt32() & 0xFFFF;
+                int langId = (int)(hkl.ToInt64() & 0xFFFF);
                 bool isChinese = langId is 0x0804 or 0x0404 or 0x0C04 or 0x1004;
                 bool isCjk = isChinese || langId is 0x0411 or 0x0412;
 
@@ -241,9 +299,19 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
                     IntPtr imeWnd = Win32Interop.ImmGetDefaultIMEWnd(fg);
                     if (imeWnd != IntPtr.Zero)
                     {
-                        int conv = Win32Interop.SendMessage(imeWnd, Win32Interop.WM_IME_CONTROL, (IntPtr)Win32Interop.IMC_GETCONVERSIONMODE, IntPtr.Zero).ToInt32();
-                        // Bit 0 (IME_CMODE_NATIVE) indicates native CJK mode vs English alphanumeric mode
-                        if ((conv & 1) == 0) label = "EN";
+                        if (Win32Interop.SendMessageTimeout(
+                                imeWnd,
+                                Win32Interop.WM_IME_CONTROL,
+                                (IntPtr)Win32Interop.IMC_GETCONVERSIONMODE,
+                                IntPtr.Zero,
+                                Win32Interop.SMTO_ABORTIFHUNG | Win32Interop.SMTO_BLOCK,
+                                100,
+                                out IntPtr convPtr) != IntPtr.Zero)
+                        {
+                            int conv = unchecked((int)convPtr.ToInt64());
+                            // Bit 0 (IME_CMODE_NATIVE) indicates native CJK mode vs English alphanumeric mode
+                            if ((conv & 1) == 0) label = "EN";
+                        }
                     }
                 }
 
@@ -271,6 +339,10 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
             }
         }
         catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _pollingKeys, 0);
+        }
     }
 
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -323,6 +395,8 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
     private async Task PollBluetoothAsync()
     {
         if (!_enabled || _disposed) return;
+        if (Interlocked.Exchange(ref _pollingBt, 1) != 0) return;
+
         try
         {
             // Query connected Bluetooth paired devices via WinRT DeviceInformation
@@ -330,37 +404,51 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
             string[] props = ["System.Devices.Aep.IsConnected", "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"];
             var devices = await DeviceInformation.FindAllAsync(selector, props, DeviceInformationKind.AssociationEndpoint);
 
+            var eventsToEmit = new List<HudEventDto>();
             var currentSet = new HashSet<string>();
-            foreach (var d in devices)
-            {
-                currentSet.Add(d.Id);
-                if (_btInitialized && !_connectedBtIds.Contains(d.Id))
-                {
-                    double? battery = null;
-                    if (d.Properties.TryGetValue("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2", out var battVal) && battVal != null)
-                    {
-                        battery = Convert.ToDouble(battVal);
-                    }
 
-                    Emit(new HudEventDto
+            lock (_btLock)
+            {
+                foreach (var d in devices)
+                {
+                    currentSet.Add(d.Id);
+                    if (_btInitialized && !_connectedBtIds.Contains(d.Id))
                     {
-                        Kind = "bluetooth",
-                        Title = string.IsNullOrWhiteSpace(d.Name) ? "蓝牙设备已连接" : d.Name,
-                        Subtitle = battery.HasValue ? $"已连接 · 电量 {battery:0}%" : "蓝牙已连接",
-                        Value = battery,
-                        Accent = "#38bdf8",
-                        DurationMs = 2800
-                    });
+                        double? battery = null;
+                        if (d.Properties.TryGetValue("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2", out var battVal) && battVal != null)
+                        {
+                            battery = Convert.ToDouble(battVal);
+                        }
+
+                        eventsToEmit.Add(new HudEventDto
+                        {
+                            Kind = "bluetooth",
+                            Title = string.IsNullOrWhiteSpace(d.Name) ? "蓝牙设备已连接" : d.Name,
+                            Subtitle = battery.HasValue ? $"已连接 · 电量 {battery:0}%" : "蓝牙已连接",
+                            Value = battery,
+                            Accent = "#38bdf8",
+                            DurationMs = 2800
+                        });
+                    }
                 }
+
+                _connectedBtIds.Clear();
+                foreach (var id in currentSet) _connectedBtIds.Add(id);
+                _btInitialized = true;
             }
 
-            _connectedBtIds.Clear();
-            foreach (var id in currentSet) _connectedBtIds.Add(id);
-            _btInitialized = true;
+            foreach (var ev in eventsToEmit)
+            {
+                Emit(ev);
+            }
         }
         catch
         {
-            _btInitialized = true;
+            lock (_btLock) { _btInitialized = true; }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pollingBt, 0);
         }
     }
 
@@ -383,15 +471,17 @@ public sealed class SystemHudService : IMMNotificationClient, IDisposable
             {
                 if (_audioDevice?.AudioEndpointVolume != null)
                 {
-                    _audioDevice.AudioEndpointVolume.OnVolumeNotification -= OnVolumeNotification;
+                    try { _audioDevice.AudioEndpointVolume.OnVolumeNotification -= OnVolumeNotification; } catch { }
                 }
                 _audioDevice?.Dispose();
                 _audioDevice = null;
-            }
-            if (_deviceEnumerator != null)
-            {
-                try { _deviceEnumerator.UnregisterEndpointNotificationCallback(this); } catch { }
-                _deviceEnumerator.Dispose();
+
+                if (_deviceEnumerator != null)
+                {
+                    try { _deviceEnumerator.UnregisterEndpointNotificationCallback(this); } catch { }
+                    _deviceEnumerator.Dispose();
+                    _deviceEnumerator = null;
+                }
             }
         }
         catch { }

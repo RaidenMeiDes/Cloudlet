@@ -1,9 +1,11 @@
 @import "tailwindcss";
 
-* {
-  box-sizing: border-box;
-  user-select: none;
-  -webkit-user-drag: none;
+@layer base {
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
 }
 
 html,
@@ -20,7 +22,9 @@ body,
 }
 
 input,
-textarea {
+textarea,
+.select-text,
+[data-selectable="true"] {
   user-select: text;
 }
 

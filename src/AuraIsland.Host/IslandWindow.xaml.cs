@@ -26,6 +26,7 @@ public partial class IslandWindow : Window
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
     private bool _webViewReady;
+    private bool _eventsSubscribed;
     private bool _interactiveFocus;
     private bool _isDraggingWindow;
     private Win32Interop.POINT _dragStartCursorPx;
@@ -36,6 +37,15 @@ public partial class IslandWindow : Window
     private (int l, int t, int r, int b, int rad) _lastRegionPx = (-1, -1, -1, -1, -1);
     private (int x, int y, int w, int h) _lastWinPosPx = (-99999, -99999, 0, 0);
     private string _currentScreenDevice = string.Empty;
+    private string _registeredHotkey = string.Empty;
+    private string? _pendingHotkeyWarning;
+    private bool _isLightSystemTheme = Win32Interop.IsSystemLightTheme();
+    private IntPtr _lastForegroundHwnd;
+    private bool _uiExpanded;
+    private string _uiActiveTab = "media";
+    private bool _uiHidden;
+    private bool _uiSlimMode;
+    private volatile bool _uiSpectrumVisible = true;
     private WindowContextDto _lastContext = new();
 
     public IslandWindow(App app)
@@ -50,13 +60,15 @@ public partial class IslandWindow : Window
         Closed += OnClosed;
         Deactivated += OnWindowDeactivated;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
         PreviewDragOver += OnWindowDragOver;
         Drop += OnWindowDrop;
 
+        // Only runs during active window drag (120fps); stopped whenever idle
         _hitTestTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
-            Interval = TimeSpan.FromMilliseconds(24)
+            Interval = TimeSpan.FromMilliseconds(8)
         };
         _hitTestTimer.Tick += OnHitTestTick;
 
@@ -81,9 +93,15 @@ public partial class IslandWindow : Window
         Win32Interop.EnableTransparentFramelessDwm(_hwnd);
         _hwndSource?.AddHook(WndProc);
 
-        _app.TrayService.RegisterHotkey(_hwnd, _app.ConfigService.Current.Hotkey);
+        var initialHotkey = _app.ConfigService.Current.Hotkey;
+        _registeredHotkey = initialHotkey;
+        if (!_app.TrayService.RegisterHotkey(_hwnd, initialHotkey))
+        {
+            _pendingHotkeyWarning = initialHotkey;
+        }
         _app.ClipboardService.AttachWindow(_hwnd);
 
+        _lastContext = new WindowContextDto { IsLightSystemTheme = _isLightSystemTheme };
         PositionOnTargetMonitor(force: true);
         UpdateWindowRegion(force: true);
     }
@@ -108,7 +126,7 @@ public partial class IslandWindow : Window
                     wwwroot,
                     CoreWebView2HostResourceAccessKind.Allow);
             }
-            else if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CLOUDLET_DEV_URL")))
+            else if (App.GetValidatedDevUrl() == null)
             {
                 System.Windows.MessageBox.Show(
                     "未找到界面资源目录 (wwwroot/index.html)，请确保完整解压压缩包后再运行 Cloudlet.exe。",
@@ -119,17 +137,14 @@ public partial class IslandWindow : Window
                 return;
             }
 
+            core.NewWindowRequested += OnNewWindowRequested;
+            core.NavigationStarting += OnNavigationStarting;
             core.WebMessageReceived += OnWebMessageReceived;
-            core.NavigationCompleted += (_, _) =>
-            {
-                _webViewReady = true;
-                PushFullSnapshot();
-            };
+            core.NavigationCompleted += OnNavigationCompleted;
 
             SubscribeServiceEvents();
             core.Navigate(_app.ResolveUiUrl("#/"));
 
-            _hitTestTimer.Start();
             _contextTimer.Start();
         }
         catch (Exception ex)
@@ -138,22 +153,104 @@ public partial class IslandWindow : Window
         }
     }
 
+    private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+    }
+
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        if (!_app.IsAllowedUiOrigin(e.Uri))
+        {
+            e.Cancel = true;
+        }
+    }
+
+    private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess) return;
+        _webViewReady = true;
+        PushFullSnapshot();
+        if (!string.IsNullOrEmpty(_pendingHotkeyWarning))
+        {
+            var failedHotkey = _pendingHotkeyWarning;
+            _pendingHotkeyWarning = null;
+            EmitHotkeyConflictWarning(failedHotkey);
+        }
+    }
+
+    private void OnMediaChanged(MediaStateDto dto) => PostEvent("media:update", dto);
+    private void OnMediaTimelineUpdated(MediaTimelineDto dto) => PostEvent("media:timeline", dto);
+    private void OnSpectrumUpdated(double[] bands)
+    {
+        if (!_uiSpectrumVisible) return;
+        PostEvent("media:spectrum", bands);
+    }
+    private void OnHudTriggered(HudEventDto dto) => PostEvent("hud:event", dto);
+    private void OnHardwareStatsUpdated(HardwareStatsDto dto) => PostEvent("hardware:update", dto);
+    private void OnShelfChanged(List<ShelfItemDto> items) => PostEvent("shelf:update", items);
+    private void OnClipboardChanged(List<ClipboardItemDto> items) => PostEvent("clipboard:update", items);
+    private void OnNotesChanged(List<NoteItemDto> items) => PostEvent("notes:update", items);
+
     private void SubscribeServiceEvents()
     {
-        _app.MediaService.MediaChanged += dto => PostEvent("media:update", dto);
-        _app.AudioSpectrumService.SpectrumUpdated += bands => PostEvent("media:spectrum", bands);
-        _app.SystemHudService.HudTriggered += dto => PostEvent("hud:event", dto);
-        _app.HardwareService.StatsUpdated += dto => PostEvent("hardware:update", dto);
-        _app.ShelfService.ShelfChanged += items => PostEvent("shelf:update", items);
-        _app.ClipboardService.ClipboardChanged += items => PostEvent("clipboard:update", items);
-        _app.NotesService.NotesChanged += items => PostEvent("notes:update", items);
+        if (_eventsSubscribed) return;
+        _eventsSubscribed = true;
+        _app.MediaService.MediaChanged += OnMediaChanged;
+        _app.MediaService.TimelineUpdated += OnMediaTimelineUpdated;
+        _app.AudioSpectrumService.SpectrumUpdated += OnSpectrumUpdated;
+        _app.SystemHudService.HudTriggered += OnHudTriggered;
+        _app.HardwareService.StatsUpdated += OnHardwareStatsUpdated;
+        _app.ShelfService.ShelfChanged += OnShelfChanged;
+        _app.ClipboardService.ClipboardChanged += OnClipboardChanged;
+        _app.NotesService.NotesChanged += OnNotesChanged;
+    }
+
+    private void UnsubscribeServiceEvents()
+    {
+        if (!_eventsSubscribed) return;
+        _eventsSubscribed = false;
+        _app.MediaService.MediaChanged -= OnMediaChanged;
+        _app.MediaService.TimelineUpdated -= OnMediaTimelineUpdated;
+        _app.AudioSpectrumService.SpectrumUpdated -= OnSpectrumUpdated;
+        _app.SystemHudService.HudTriggered -= OnHudTriggered;
+        _app.HardwareService.StatsUpdated -= OnHardwareStatsUpdated;
+        _app.ShelfService.ShelfChanged -= OnShelfChanged;
+        _app.ClipboardService.ClipboardChanged -= OnClipboardChanged;
+        _app.NotesService.NotesChanged -= OnNotesChanged;
+    }
+
+    private void EmitHotkeyConflictWarning(string hotkey)
+    {
+        _app.SystemHudService.Emit(new HudEventDto
+        {
+            Kind = "info",
+            Title = $"快捷键 {hotkey} 注册失败",
+            Subtitle = "可能被其他程序占用，请在设置中更换",
+            Accent = "#f59e0b",
+            DurationMs = 3400
+        });
+    }
+
+    private void UpdateSpectrumVisibility()
+    {
+        bool fsHidden = _lastContext.IsFullscreen && _app.ConfigService.Current.HideOnFullscreen;
+        _uiSpectrumVisible = !fsHidden && !_uiHidden && !_uiSlimMode && (!_uiExpanded || _uiActiveTab == "media");
     }
 
     public void OnConfigChanged(AppConfig cfg)
     {
         Dispatcher.Invoke(() =>
         {
-            _app.TrayService.RegisterHotkey(_hwnd, cfg.Hotkey);
+            if (!string.Equals(_registeredHotkey, cfg.Hotkey, StringComparison.OrdinalIgnoreCase))
+            {
+                _registeredHotkey = cfg.Hotkey;
+                if (!_app.TrayService.RegisterHotkey(_hwnd, cfg.Hotkey))
+                {
+                    EmitHotkeyConflictWarning(cfg.Hotkey);
+                }
+            }
+            UpdateSpectrumVisibility();
             PositionOnTargetMonitor(force: true);
             PostEvent("config:update", cfg);
         });
@@ -192,33 +289,30 @@ public partial class IslandWindow : Window
 
     private void OnHitTestTick(object? sender, EventArgs e)
     {
-        if (_hwnd == IntPtr.Zero) return;
-
-        if (_isDraggingWindow)
+        if (_hwnd == IntPtr.Zero || !_isDraggingWindow)
         {
-            HandleActiveWindowDragTick();
+            _hitTestTimer.Stop();
             return;
         }
 
-        // Keep window completely unclickable & hidden during fullscreen apps/games
-        if (_lastContext.IsFullscreen && _app.ConfigService.Current.HideOnFullscreen)
-        {
-            ApplyEmptyRegion();
-            return;
-        }
-
-        UpdateWindowRegion(force: false);
+        HandleActiveWindowDragTick();
     }
 
     private void StartWindowDrag()
     {
         if (_hwnd == IntPtr.Zero || _app.ConfigService.Current.LockPosition) return;
+        // Guard against phantom drags if mouse button was already released
+        if ((Win32Interop.GetAsyncKeyState(Win32Interop.VK_LBUTTON) & 0x8000) == 0)
+        {
+            PostEvent("window:dragEnd", new { });
+            return;
+        }
         if (!Win32Interop.GetCursorPos(out _dragStartCursorPx)) return;
         if (!Win32Interop.GetWindowRect(_hwnd, out _dragStartWinRect)) return;
 
         _dragTargetScreen = _app.WindowMonitorService.ResolveTargetScreen(_app.ConfigService.Current);
         _isDraggingWindow = true;
-        _hitTestTimer.Interval = TimeSpan.FromMilliseconds(8);
+        _hitTestTimer.Start();
     }
 
     private void HandleActiveWindowDragTick()
@@ -234,17 +328,21 @@ public partial class IslandWindow : Window
             ? Screen.FromPoint(new System.Drawing.Point(cur.X, cur.Y))
             : (_dragTargetScreen ?? _app.WindowMonitorService.ResolveTargetScreen(_app.ConfigService.Current));
 
+        var centerPt = new Win32Interop.POINT
+        {
+            X = screen.Bounds.Left + screen.Bounds.Width / 2,
+            Y = screen.Bounds.Top + 10
+        };
+        IntPtr hMon = Win32Interop.MonitorFromPoint(centerPt, 2);
+        var (sx, sy) = Win32Interop.GetMonitorScale(hMon);
+
         int dx = cur.X - _dragStartCursorPx.X;
         int dy = cur.Y - _dragStartCursorPx.Y;
 
-        int winW = _dragStartWinRect.Width;
-        int winH = _dragStartWinRect.Height;
+        int winW = (int)Math.Round(Width * sx);
+        int winH = (int)Math.Round(Height * sy);
         int targetX = _dragStartWinRect.Left + dx;
         int targetY = _dragStartWinRect.Top + dy;
-
-        var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this);
-        double sx = dpi.DpiScaleX;
-        double sy = dpi.DpiScaleY;
 
         // Magnetic snap to horizontal center (±14px) and top edge (±12px)
         int centerWinX = screen.Bounds.Left + (screen.Bounds.Width - winW) / 2;
@@ -270,9 +368,11 @@ public partial class IslandWindow : Window
         targetX = Math.Clamp(targetX, minWinX, Math.Max(minWinX, maxWinX));
         targetY = Math.Clamp(targetY, minWinY, Math.Max(minWinY, maxWinY));
 
-        Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST, targetX, targetY, 0, 0,
-            Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE);
+        bool sizeChanged = winW != _lastWinPosPx.w || winH != _lastWinPosPx.h;
+        uint flags = Win32Interop.SWP_NOACTIVATE | (sizeChanged ? 0u : Win32Interop.SWP_NOSIZE);
+        Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST, targetX, targetY, winW, winH, flags);
         _lastWinPosPx = (targetX, targetY, winW, winH);
+        _currentScreenDevice = screen.DeviceName;
 
         if (!leftDown)
         {
@@ -283,7 +383,7 @@ public partial class IslandWindow : Window
     private void FinishWindowDrag(Screen? screen = null, int? finalX = null, int? finalY = null, int? winW = null, double sx = 1.0, double sy = 1.0)
     {
         _isDraggingWindow = false;
-        _hitTestTimer.Interval = TimeSpan.FromMilliseconds(24);
+        _hitTestTimer.Stop();
 
         if (screen != null && finalX.HasValue && finalY.HasValue && winW.HasValue)
         {
@@ -342,7 +442,7 @@ public partial class IslandWindow : Window
         var targetScreen = _app.WindowMonitorService.ResolveTargetScreen(cfg);
         PositionOnTargetMonitor(force: false, preResolved: targetScreen);
 
-        var ctx = _app.WindowMonitorService.InspectContext(targetScreen, _hwnd, cfg);
+        var ctx = _app.WindowMonitorService.InspectContext(targetScreen, _hwnd, cfg, _isLightSystemTheme);
 
         bool changed =
             ctx.IsFullscreen != _lastContext.IsFullscreen ||
@@ -352,6 +452,7 @@ public partial class IslandWindow : Window
         if (changed)
         {
             _lastContext = ctx;
+            UpdateSpectrumVisibility();
             if (ctx.IsFullscreen && cfg.HideOnFullscreen)
             {
                 ApplyEmptyRegion();
@@ -363,15 +464,21 @@ public partial class IslandWindow : Window
             PostEvent("window:context", ctx);
         }
 
-        // Re-assert topmost gently when not hidden so Start11/fullscreen transitions never bury the island
+        // Only re-assert topmost when foreground window changed, context transitioned, or WS_EX_TOPMOST was lost
         if (!ctx.IsFullscreen)
         {
-            Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST, 0, 0, 0, 0,
-                Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE);
+            IntPtr fg = Win32Interop.GetForegroundWindow();
+            bool isTopMost = (Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE).ToInt64() & Win32Interop.WS_EX_TOPMOST) != 0;
+            if (changed || fg != _lastForegroundHwnd || !isTopMost)
+            {
+                _lastForegroundHwnd = fg;
+                Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST, 0, 0, 0, 0,
+                    Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE);
+            }
         }
     }
 
-    private void PositionOnTargetMonitor(bool force, Screen? preResolved = null)
+    private void PositionOnTargetMonitor(bool force, Screen? preResolved = null, bool checkBounds = false)
     {
         if (_isDraggingWindow) return;
         try
@@ -379,7 +486,7 @@ public partial class IslandWindow : Window
             var cfg = _app.ConfigService.Current;
             var screen = preResolved ?? _app.WindowMonitorService.ResolveTargetScreen(cfg);
             bool screenChanged = !string.Equals(screen.DeviceName, _currentScreenDevice, StringComparison.OrdinalIgnoreCase);
-            if (!force && !screenChanged)
+            if (!force && !screenChanged && !checkBounds)
                 return;
 
             _currentScreenDevice = screen.DeviceName;
@@ -475,6 +582,7 @@ public partial class IslandWindow : Window
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (!_app.IsAllowedUiOrigin(e.Source)) return;
         try
         {
             var env = JsonSerializer.Deserialize<IpcEnvelope>(e.WebMessageAsJson, JsonOptions);
@@ -538,9 +646,16 @@ public partial class IslandWindow : Window
                         _pillRadiusDip = b.Radius > 0 ? b.Radius : Math.Min(b.Width, b.Height) / 2.0;
                         if (!_isDraggingWindow && (_app.ConfigService.Current.OffsetX != 0 || _app.ConfigService.Current.OffsetY != 0))
                         {
-                            PositionOnTargetMonitor(force: true);
+                            PositionOnTargetMonitor(force: false, checkBounds: true);
                         }
-                        UpdateWindowRegion(force: false);
+                        if (_lastContext.IsFullscreen && _app.ConfigService.Current.HideOnFullscreen)
+                        {
+                            ApplyEmptyRegion();
+                        }
+                        else
+                        {
+                            UpdateWindowRegion(force: false);
+                        }
                         if (_interactiveFocus != b.InteractiveFocus)
                         {
                             _interactiveFocus = b.InteractiveFocus;
@@ -621,11 +736,15 @@ public partial class IslandWindow : Window
             case "ui:activity":
                 if (env.Payload.HasValue)
                 {
-                    bool isExp = env.Payload.Value.TryGetProperty("expanded", out var expEl) && expEl.GetBoolean();
-                    string tab = env.Payload.Value.TryGetProperty("activeTab", out var tabEl) ? (tabEl.GetString() ?? "") : "";
+                    _uiExpanded = env.Payload.Value.TryGetProperty("expanded", out var expEl) && expEl.GetBoolean();
+                    _uiActiveTab = env.Payload.Value.TryGetProperty("activeTab", out var tabEl) ? (tabEl.GetString() ?? "") : "";
+                    _uiHidden = env.Payload.Value.TryGetProperty("hidden", out var hidEl) && hidEl.GetBoolean();
+                    _uiSlimMode = env.Payload.Value.TryGetProperty("slimMode", out var slimEl) && slimEl.GetBoolean();
+                    UpdateSpectrumVisibility();
+
                     bool needsIdle = _app.ConfigService.Current.IdleMetric != "none";
-                    _app.HardwareService.SetSamplingCadence(isExp && tab == "monitor", needsIdle);
-                    if (isExp && tab == "media" && _app.MediaService.Current.IsPlaying)
+                    _app.HardwareService.SetSamplingCadence(_uiExpanded && _uiActiveTab == "monitor", needsIdle);
+                    if (_uiExpanded && _uiActiveTab == "media" && _app.MediaService.Current.IsPlaying)
                     {
                         _app.AudioSpectrumService.NotifyAudioExpected(true);
                     }
@@ -801,7 +920,7 @@ public partial class IslandWindow : Window
         {
             try
             {
-                if (WebView.CoreWebView2 == null) return;
+                if (!_webViewReady || WebView.CoreWebView2 == null) return;
                 var json = JsonSerializer.Serialize(new { type, payload }, JsonOptions);
                 WebView.CoreWebView2.PostWebMessageAsJson(json);
             }
@@ -825,11 +944,49 @@ public partial class IslandWindow : Window
         });
     }
 
+    private void OnUserPreferenceChanged(object? sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category != Microsoft.Win32.UserPreferenceCategory.General) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            bool nextLight = Win32Interop.IsSystemLightTheme();
+            if (nextLight == _isLightSystemTheme) return;
+            _isLightSystemTheme = nextLight;
+            _lastContext = new WindowContextDto
+            {
+                IsFullscreen = _lastContext.IsFullscreen,
+                IsMaximized = _lastContext.IsMaximized,
+                IsLightSystemTheme = nextLight,
+                DragNearTop = _lastContext.DragNearTop
+            };
+            PostEvent("window:context", _lastContext);
+        });
+    }
+
     private void OnClosed(object? sender, EventArgs e)
     {
+        _webViewReady = false;
+        _uiSpectrumVisible = false;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        UnsubscribeServiceEvents();
         _hitTestTimer.Stop();
         _contextTimer.Stop();
         _hwndSource?.RemoveHook(WndProc);
+
+        try
+        {
+            var core = WebView.CoreWebView2;
+            if (core != null)
+            {
+                core.NewWindowRequested -= OnNewWindowRequested;
+                core.NavigationStarting -= OnNavigationStarting;
+                core.WebMessageReceived -= OnWebMessageReceived;
+                core.NavigationCompleted -= OnNavigationCompleted;
+            }
+        }
+        catch { }
+
+        try { WebView.Dispose(); } catch { }
     }
 }

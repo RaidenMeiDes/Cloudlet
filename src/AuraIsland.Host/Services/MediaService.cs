@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using AuraIsland.Host.Models;
 using Windows.Media.Control;
@@ -8,12 +10,15 @@ namespace AuraIsland.Host.Services;
 
 public sealed class MediaService : IDisposable
 {
+    private const int MaxCoverSizePx = 160;
+
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _currentSession;
     private readonly System.Threading.Timer _timelineTimer;
+    private readonly SemaphoreSlim _refreshSemaphore = new(1, 1);
     private readonly object _lock = new();
-    private bool _disposed;
-    private bool _enabled = true;
+    private volatile bool _disposed;
+    private volatile bool _enabled = true;
     private string? _preferredSessionId;
     private string _lastTrackKey = string.Empty;
     private string? _cachedThumbBase64;
@@ -21,6 +26,7 @@ public sealed class MediaService : IDisposable
 
     public MediaStateDto Current { get; private set; } = new();
     public event Action<MediaStateDto>? MediaChanged;
+    public event Action<MediaTimelineDto>? TimelineUpdated;
     public event Action<bool>? PlaybackActiveChanged;
 
     public MediaService()
@@ -33,8 +39,11 @@ public sealed class MediaService : IDisposable
         _enabled = enabled;
         if (!enabled)
         {
+            _lastTrackKey = string.Empty;
+            _cachedThumbBase64 = null;
             Current = new MediaStateDto();
             MediaChanged?.Invoke(Current);
+            PlaybackActiveChanged?.Invoke(false);
         }
         else
         {
@@ -134,24 +143,32 @@ public sealed class MediaService : IDisposable
     {
         if (_disposed || !_enabled) return;
 
-        GlobalSystemMediaTransportControlsSession? session;
-        lock (_lock)
-        {
-            session = _currentSession ?? _manager?.GetCurrentSession();
-        }
-
-        if (session == null)
-        {
-            if (Current.HasMedia)
-            {
-                Current = new MediaStateDto();
-                MediaChanged?.Invoke(Current);
-            }
-            return;
-        }
-
+        bool acquired = false;
         try
         {
+            await _refreshSemaphore.WaitAsync();
+            acquired = true;
+            if (_disposed || !_enabled) return;
+
+            GlobalSystemMediaTransportControlsSession? session;
+            lock (_lock)
+            {
+                session = _currentSession ?? _manager?.GetCurrentSession();
+            }
+
+            if (session == null)
+            {
+                if (Current.HasMedia || Current.IsPlaying)
+                {
+                    _lastTrackKey = string.Empty;
+                    _cachedThumbBase64 = null;
+                    Current = new MediaStateDto();
+                    MediaChanged?.Invoke(Current);
+                }
+                PlaybackActiveChanged?.Invoke(false);
+                return;
+            }
+
             var props = await session.TryGetMediaPropertiesAsync();
             var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
@@ -209,25 +226,60 @@ public sealed class MediaService : IDisposable
             }
         }
         catch { }
+        finally
+        {
+            if (acquired)
+            {
+                try { _refreshSemaphore.Release(); } catch { }
+            }
+        }
     }
 
     private Task RefreshTimelineOnlyAsync()
     {
-        if (_disposed || !_enabled || !Current.HasMedia || !Current.IsPlaying)
+        if (_disposed || !_enabled) return Task.CompletedTask;
+
+        var snapshot = Current;
+        if (!snapshot.HasMedia || !snapshot.IsPlaying)
             return Task.CompletedTask;
 
-        GlobalSystemMediaTransportControlsSession? session;
-        lock (_lock) { session = _currentSession; }
-        if (session == null) return Task.CompletedTask;
+        if (!_refreshSemaphore.Wait(0))
+            return Task.CompletedTask;
 
         try
         {
+            if (_disposed || !_enabled) return Task.CompletedTask;
+            snapshot = Current;
+            if (!snapshot.HasMedia || !snapshot.IsPlaying)
+                return Task.CompletedTask;
+
+            GlobalSystemMediaTransportControlsSession? session;
+            lock (_lock) { session = _currentSession; }
+            if (session == null)
+            {
+                Current = CloneWithTimeline(snapshot, snapshot.PositionSec, snapshot.DurationSec, false);
+                TimelineUpdated?.Invoke(new MediaTimelineDto
+                {
+                    PositionSec = snapshot.PositionSec,
+                    DurationSec = snapshot.DurationSec,
+                    IsPlaying = false
+                });
+                PlaybackActiveChanged?.Invoke(false);
+                return Task.CompletedTask;
+            }
+
             var playback = session.GetPlaybackInfo();
             bool stillPlaying = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
             if (!stillPlaying)
             {
-                Current.IsPlaying = false;
-                MediaChanged?.Invoke(Current);
+                Current = CloneWithTimeline(snapshot, snapshot.PositionSec, snapshot.DurationSec, false);
+                TimelineUpdated?.Invoke(new MediaTimelineDto
+                {
+                    PositionSec = snapshot.PositionSec,
+                    DurationSec = snapshot.DurationSec,
+                    IsPlaying = false
+                });
+                PlaybackActiveChanged?.Invoke(false);
                 return Task.CompletedTask;
             }
 
@@ -236,20 +288,47 @@ public sealed class MediaService : IDisposable
             {
                 double duration = Math.Max(0, timeline.EndTime.TotalSeconds);
                 double pos = timeline.Position.TotalSeconds;
-                if (timeline.LastUpdatedTime != default && Current.IsPlaying)
+                if (timeline.LastUpdatedTime != default)
                 {
                     var elapsed = (DateTimeOffset.UtcNow - timeline.LastUpdatedTime).TotalSeconds;
                     if (elapsed is > 0 and < 3600) pos += elapsed;
                 }
-                Current.DurationSec = duration;
-                Current.PositionSec = duration > 0 ? Math.Clamp(pos, 0, duration) : Math.Max(0, pos);
-                MediaChanged?.Invoke(Current);
+                double clampedPos = duration > 0 ? Math.Clamp(pos, 0, duration) : Math.Max(0, pos);
+                Current = CloneWithTimeline(snapshot, clampedPos, duration, true);
+                TimelineUpdated?.Invoke(new MediaTimelineDto
+                {
+                    PositionSec = clampedPos,
+                    DurationSec = duration,
+                    IsPlaying = true
+                });
             }
         }
         catch { }
+        finally
+        {
+            try { _refreshSemaphore.Release(); } catch { }
+        }
 
         return Task.CompletedTask;
     }
+
+    private static MediaStateDto CloneWithTimeline(MediaStateDto src, double positionSec, double durationSec, bool isPlaying) => new()
+    {
+        HasMedia = src.HasMedia,
+        IsPlaying = isPlaying,
+        ActiveSessionId = src.ActiveSessionId,
+        Sessions = src.Sessions,
+        Title = src.Title,
+        Artist = src.Artist,
+        Album = src.Album,
+        SourceApp = src.SourceApp,
+        ThumbnailBase64 = src.ThumbnailBase64,
+        AccentColor = src.AccentColor,
+        PositionSec = positionSec,
+        DurationSec = durationSec,
+        CanSkipNext = src.CanSkipNext,
+        CanSkipPrev = src.CanSkipPrev
+    };
 
     public async Task TogglePlayPauseAsync()
     {
@@ -346,8 +425,55 @@ public sealed class MediaService : IDisposable
             await reader.LoadAsync((uint)stream.Size);
             reader.ReadBytes(bytes);
 
-            string accent = ComputeVibrantAccent(bytes);
-            string base64 = "data:image/jpeg;base64," + Convert.ToBase64String(bytes);
+            return ResizeThumbnailAndComputeAccent(bytes);
+        }
+        catch
+        {
+            return (null, "#60a5fa");
+        }
+    }
+
+    private static (string? base64, string accent) ResizeThumbnailAndComputeAccent(byte[] imageBytes)
+    {
+        try
+        {
+            using var ms = new MemoryStream(imageBytes);
+            using var bmp = new Bitmap(ms);
+            string accent = ComputeVibrantAccent(bmp);
+
+            int targetW = bmp.Width;
+            int targetH = bmp.Height;
+            if (targetW > MaxCoverSizePx || targetH > MaxCoverSizePx)
+            {
+                double ratio = Math.Min((double)MaxCoverSizePx / targetW, (double)MaxCoverSizePx / targetH);
+                targetW = Math.Max(1, (int)Math.Round(targetW * ratio));
+                targetH = Math.Max(1, (int)Math.Round(targetH * ratio));
+            }
+
+            using var resized = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(resized))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Black);
+                g.DrawImage(bmp, 0, 0, targetW, targetH);
+            }
+
+            using var outMs = new MemoryStream();
+            var jpegCodec = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            if (jpegCodec != null)
+            {
+                using var ep = new EncoderParameters(1);
+                ep.Param[0] = new EncoderParameter(Encoder.Quality, 82L);
+                resized.Save(outMs, jpegCodec, ep);
+            }
+            else
+            {
+                resized.Save(outMs, ImageFormat.Jpeg);
+            }
+
+            string base64 = "data:image/jpeg;base64," + Convert.ToBase64String(outMs.ToArray());
             return (base64, accent);
         }
         catch
@@ -356,12 +482,10 @@ public sealed class MediaService : IDisposable
         }
     }
 
-    private static string ComputeVibrantAccent(byte[] imageBytes)
+    private static string ComputeVibrantAccent(Bitmap bmp)
     {
         try
         {
-            using var ms = new MemoryStream(imageBytes);
-            using var bmp = new Bitmap(ms);
             using var small = new Bitmap(bmp, new Size(24, 24));
 
             double bestScore = -1;
@@ -432,5 +556,6 @@ public sealed class MediaService : IDisposable
             }
             catch { }
         }
+        try { _refreshSemaphore.Dispose(); } catch { }
     }
 }

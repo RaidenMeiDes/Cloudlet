@@ -3,15 +3,16 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Disc3, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
 import { AppConfig, MediaState, formatTimeSec } from '../types/ipc';
 import { postToHost } from '../hooks/useHostBridge';
+import { FullSpectrumBars } from './SpectrumBars';
 
 interface MediaPanelProps {
   config: AppConfig;
   media: MediaState;
-  spectrum: number[];
+  staticSpectrum?: number[];
   isLight: boolean;
 }
 
-export function MediaPanel({ config, media, spectrum, isLight }: MediaPanelProps) {
+export function MediaPanel({ config, media, staticSpectrum, isLight }: MediaPanelProps) {
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const scrubbingRef = useRef(false);
@@ -41,10 +42,6 @@ export function MediaPanel({ config, media, spectrum, isLight }: MediaPanelProps
 
   const displayPos = scrubSec ?? media.positionSec;
   const progress = media.durationSec > 0 ? Math.min(100, (displayPos / media.durationSec) * 100) : 0;
-  const bars =
-    spectrum.length >= 20
-      ? spectrum.slice(0, 20)
-      : Array.from({ length: 20 }, (_, i) => (media.isPlaying ? 0.12 + ((i * 7) % 10) * 0.03 : 0.06));
 
   const calcSecondsFromClientX = (clientX: number) => {
     const el = trackRef.current;
@@ -186,28 +183,13 @@ export function MediaPanel({ config, media, spectrum, isLight }: MediaPanelProps
         </div>
       </div>
 
-      {/* Middle: 20-band real-time WASAPI audio spectrum */}
-      <div className="my-1.5 flex h-9 items-end justify-between gap-[3px] px-1">
-        {bars.map((val, idx) => {
-          const pct = config.enableSpectrum
-            ? Math.max(8, Math.round(val * 100))
-            : media.isPlaying
-              ? 20 + ((idx * 17) % 45)
-              : 10;
-          return (
-            <motion.div
-              key={idx}
-              className="flex-1 rounded-full"
-              animate={{ height: `${pct}%` }}
-              transition={{ duration: 0.08 }}
-              style={{
-                background: `linear-gradient(180deg, ${accent}, ${accent}44)`,
-                opacity: media.isPlaying ? 0.92 : 0.32,
-              }}
-            />
-          );
-        })}
-      </div>
+      {/* Middle: 20-band real-time WASAPI audio spectrum (isolated subscription + GPU scaleY) */}
+      <FullSpectrumBars
+        enabled={config.enableSpectrum}
+        isPlaying={media.isPlaying}
+        accentColor={accent}
+        staticBands={staticSpectrum}
+      />
 
       {/* Bottom: Scrubbable seek bar + Transport controls */}
       <div className="space-y-2">

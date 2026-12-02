@@ -24,12 +24,14 @@ import {
   HudEvent,
   IslandTab,
   MediaState,
+  MediaTimelineUpdate,
   NoteItem,
   PomodoroState,
   ShelfItem,
   WindowContext,
 } from '../types/ipc';
 import { HostMessage, postFilesToHost, postToHost, useHostEvents } from '../hooks/useHostBridge';
+import { emitSpectrum } from '../hooks/useSpectrumStore';
 import { CompactPill } from './CompactPill';
 import { HudToastView } from './HudToastView';
 import { MediaPanel } from './MediaPanel';
@@ -73,7 +75,6 @@ const INITIAL_CONTEXT: WindowContext = {
 export function DynamicIsland() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [media, setMedia] = useState<MediaState>(INITIAL_MEDIA);
-  const [spectrum, setSpectrum] = useState<number[]>([]);
   const [hardware, setHardware] = useState<HardwareStats>(INITIAL_HARDWARE);
   const [shelf, setShelf] = useState<ShelfItem[]>([]);
   const [clipboard, setClipboard] = useState<ClipboardItem[]>([]);
@@ -105,22 +106,15 @@ export function DynamicIsland() {
   const windowDragCandidate = useRef<{ x: number; y: number } | null>(null);
   const isDraggingWindowRef = useRef(false);
   const suppressNextClickRef = useRef(false);
+  const prevPomodoroRemainingRef = useRef(pomodoro.remainingSeconds);
 
-  // Sync Pomodoro countdown globally even while collapsed
+  // Sync Pomodoro countdown globally even while collapsed (pure state updater)
   useEffect(() => {
     if (!pomodoro.running) return;
     const id = window.setInterval(() => {
       setPomodoro((prev) => {
         if (!prev.running) return prev;
         if (prev.remainingSeconds <= 1) {
-          postToHost('hud:notify', {
-            kind: 'timer',
-            title: `${prev.label} 已完成`,
-            subtitle: '休息一下喝口水吧',
-            accent: '#fb7185',
-            durationMs: 3600,
-          });
-          playGentleChime();
           return { ...prev, running: false, remainingSeconds: 0 };
         }
         return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
@@ -128,6 +122,31 @@ export function DynamicIsland() {
     }, 1000);
     return () => window.clearInterval(id);
   }, [pomodoro.running]);
+
+  // Run Pomodoro completion side effects outside the state updater
+  useEffect(() => {
+    const prevRem = prevPomodoroRemainingRef.current;
+    prevPomodoroRemainingRef.current = pomodoro.remainingSeconds;
+    if (prevRem > 0 && pomodoro.remainingSeconds === 0 && !pomodoro.running) {
+      postToHost('hud:notify', {
+        kind: 'timer',
+        title: `${pomodoro.label} 已完成`,
+        subtitle: '休息一下喝口水吧',
+        accent: '#fb7185',
+        durationMs: 3600,
+      });
+      playGentleChime();
+    }
+  }, [pomodoro.remainingSeconds, pomodoro.running, pomodoro.label]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverOpenTimer.current) window.clearTimeout(hoverOpenTimer.current);
+      if (hoverCloseTimer.current) window.clearTimeout(hoverCloseTimer.current);
+      if (hudTimer.current) window.clearTimeout(hudTimer.current);
+      if (dragWatchdogTimer.current) window.clearTimeout(dragWatchdogTimer.current);
+    };
+  }, []);
 
   const clearTimers = () => {
     if (hoverOpenTimer.current) {
@@ -159,8 +178,17 @@ export function DynamicIsland() {
       case 'media:update':
         setMedia(msg.payload as MediaState);
         break;
+      case 'media:timeline': {
+        const t = msg.payload as MediaTimelineUpdate;
+        setMedia((prev) =>
+          prev.hasMedia
+            ? { ...prev, positionSec: t.positionSec, durationSec: t.durationSec, isPlaying: t.isPlaying }
+            : prev
+        );
+        break;
+      }
       case 'media:spectrum':
-        setSpectrum(msg.payload as number[]);
+        emitSpectrum(msg.payload as number[]);
         break;
       case 'hardware:update':
         setHardware(msg.payload as HardwareStats);
@@ -220,6 +248,7 @@ export function DynamicIsland() {
         break;
       case 'host:blurCollapse':
         setInputFocused(false);
+        setQuickMenu(false);
         if (!pinnedRef.current) setExpanded(false);
         break;
       case 'host:toggleExpand':
@@ -244,6 +273,33 @@ export function DynamicIsland() {
   const hidden = config.hideOnFullscreen && windowCtx.isFullscreen;
   const slimMode = !expanded && !quickMenu && !activeHud && config.avoidMaximized && windowCtx.isMaximized;
   const showHud = !expanded && !quickMenu && Boolean(activeHud) && config.enableSystemHud;
+  const isCustomPositioned = (config.offsetX ?? 0) !== 0 || (config.offsetY ?? 0) !== 0;
+
+  // Compute dynamic dimensions for fluid Framer Motion spring morphing
+  const targetDimensions = useMemo(() => {
+    if (expanded) {
+      return { width: 472, height: 248, radius: Math.max(22, config.cornerRadius) };
+    }
+    if (quickMenu) {
+      const extraCount = (pomodoro.running ? 1 : 0) + (isCustomPositioned ? 1 : 0);
+      return { width: 292 + extraCount * 74, height: 42, radius: 999 };
+    }
+    if (showHud) {
+      return { width: 310, height: 48, radius: Math.min(26, config.cornerRadius) };
+    }
+    if (slimMode) {
+      return { width: 112, height: 10, radius: 999 };
+    }
+    const isMediaCompact = config.enableMedia && media.hasMedia && media.isPlaying;
+    if (isMediaCompact) {
+      return { width: 252, height: 38, radius: 999 };
+    }
+    const idleW = config.idleMetric === 'none' || !config.enableHardware ? 118 : 196;
+    return { width: idleW, height: 36, radius: 999 };
+  }, [expanded, quickMenu, pomodoro.running, isCustomPositioned, showHud, slimMode, config.cornerRadius, config.enableMedia, config.idleMetric, config.enableHardware, media.hasMedia, media.isPlaying]);
+
+  const targetRadiusRef = useRef(targetDimensions.radius);
+  targetRadiusRef.current = targetDimensions.radius;
 
   // Report current pill bounding box to WPF for OS-native SetWindowRgn click-through (deduplicated)
   const reportBounds = useCallback(
@@ -257,8 +313,7 @@ export function DynamicIsland() {
       const height = Math.round(r.height);
       if (width <= 10 || height <= 4) return;
 
-      const computedRadius = parseFloat(window.getComputedStyle(el).borderRadius) || Math.min(width, height) / 2;
-      const radius = Math.round(Math.min(computedRadius, Math.min(width, height) / 2));
+      const radius = Math.round(Math.min(targetRadiusRef.current, Math.min(width, height) / 2));
       const focusFlag = expanded && inputFocused;
       const key = `${x}|${y}|${width}|${height}|${radius}|${focusFlag}`;
       if (!force && key === lastBoundsKey.current) return;
@@ -291,14 +346,13 @@ export function DynamicIsland() {
       setInputFocused(false);
       postToHost('ui:releaseFocus');
     }
-    postToHost('ui:activity', { expanded, activeTab });
-  }, [expanded, inputFocused, activeTab]);
+    postToHost('ui:activity', { expanded, activeTab, hidden, slimMode });
+  }, [expanded, inputFocused, activeTab, hidden, slimMode]);
 
   const isLightTheme =
     config.theme === 'pearl' ||
     config.theme === 'glass' ||
     (config.theme === 'adaptive' && windowCtx.isLightSystemTheme);
-  const accentColor = activeHud?.accent || (media.hasMedia && media.isPlaying ? media.accentColor : '#3b82f6');
 
   // Auto-stop Pomodoro if user disables it in Settings
   useEffect(() => {
@@ -307,54 +361,23 @@ export function DynamicIsland() {
     }
   }, [config.enablePomodoro, pomodoro.running]);
 
+  const hasTools =
+    config.enablePomodoro !== false || config.enableClipboard !== false || config.enableNotes !== false;
+
   const availableTabs = useMemo(() => {
     const tabs: { id: IslandTab; label: string; icon: typeof Disc3 }[] = [];
     if (config.enableMedia) tabs.push({ id: 'media', label: '媒体', icon: Disc3 });
     if (config.enableHardware) tabs.push({ id: 'monitor', label: '监控', icon: Activity });
     if (config.enableShelf) tabs.push({ id: 'shelf', label: '暂存架', icon: FolderKanban });
-    const hasTools =
-      config.enablePomodoro !== false || config.enableClipboard !== false || config.enableNotes !== false;
     if (hasTools) tabs.push({ id: 'tools', label: '效率', icon: Sparkles });
     return tabs;
-  }, [
-    config.enableMedia,
-    config.enableHardware,
-    config.enableShelf,
-    config.enablePomodoro,
-    config.enableClipboard,
-    config.enableNotes,
-  ]);
+  }, [config.enableMedia, config.enableHardware, config.enableShelf, hasTools]);
 
   useEffect(() => {
     if (!availableTabs.some((t) => t.id === activeTab) && availableTabs.length > 0) {
       setActiveTab(availableTabs[0].id);
     }
   }, [availableTabs, activeTab]);
-
-  const isCustomPositioned = (config.offsetX ?? 0) !== 0 || (config.offsetY ?? 0) !== 0;
-
-  // Compute dynamic dimensions for fluid Framer Motion spring morphing
-  const targetDimensions = useMemo(() => {
-    if (expanded) {
-      return { width: 472, height: 248, radius: Math.max(22, config.cornerRadius) };
-    }
-    if (quickMenu) {
-      const extraCount = (pomodoro.running ? 1 : 0) + (isCustomPositioned ? 1 : 0);
-      return { width: 292 + extraCount * 74, height: 42, radius: 999 };
-    }
-    if (showHud) {
-      return { width: 310, height: 48, radius: Math.min(26, config.cornerRadius) };
-    }
-    if (slimMode) {
-      return { width: 112, height: 10, radius: 999 };
-    }
-    const isMediaCompact = config.enableMedia && media.hasMedia && media.isPlaying;
-    if (isMediaCompact) {
-      return { width: 252, height: 38, radius: 999 };
-    }
-    const idleW = config.idleMetric === 'none' || !config.enableHardware ? 118 : 196;
-    return { width: idleW, height: 36, radius: 999 };
-  }, [expanded, quickMenu, pomodoro.running, isCustomPositioned, showHud, slimMode, config.cornerRadius, config.enableMedia, config.idleMetric, config.enableHardware, media.hasMedia, media.isPlaying]);
 
   const pillSurfaceStyle = useMemo(() => {
     const op = Math.max(0.55, Math.min(1, config.opacity));
@@ -467,6 +490,10 @@ export function DynamicIsland() {
   const handlePillMouseMove = (e: React.MouseEvent) => {
     const start = windowDragCandidate.current;
     if (!start || isDraggingWindowRef.current) return;
+    if ((e.buttons & 1) === 0) {
+      windowDragCandidate.current = null;
+      return;
+    }
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
     if (dx * dx + dy * dy > 25) {
@@ -712,26 +739,50 @@ export function DynamicIsland() {
 
                   {/* Active Panel Body */}
                   <div className="flex-1 overflow-hidden">
-                    {activeTab === 'media' && (
-                      <MediaPanel config={config} media={media} spectrum={spectrum} isLight={isLightTheme} />
-                    )}
-                    {activeTab === 'monitor' && <MonitorPanel hardware={hardware} isLight={isLightTheme} />}
-                    {activeTab === 'shelf' && (
-                      <ShelfPanel items={shelf} dragHovering={dragHovering} isLight={isLightTheme} />
-                    )}
-                    {activeTab === 'tools' && (
-                      <ToolsPanel
-                        config={config}
-                        pomodoro={pomodoro}
-                        onPomodoroChange={setPomodoro}
-                        clipboard={clipboard}
-                        notes={notes}
-                        isLight={isLightTheme}
-                        onInputFocusChange={(focused) => {
-                          setInputFocused(focused);
-                          postToHost(focused ? 'ui:requestFocus' : 'ui:releaseFocus');
-                        }}
-                      />
+                    {availableTabs.length === 0 ? (
+                      <div className="flex h-[182px] flex-col items-center justify-center gap-2.5 text-center">
+                        <div className={`text-[13px] font-medium ${isLightTheme ? 'text-slate-800' : 'text-white/90'}`}>
+                          所有功能模块均已关闭
+                        </div>
+                        <div className={`text-[11px] ${isLightTheme ? 'text-slate-500' : 'text-white/55'}`}>
+                          可在设置中心重新启用媒体、监控、暂存架或效率工具
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            postToHost('app:openSettings');
+                          }}
+                          className="rounded-full bg-sky-500/20 px-3.5 py-1.5 text-[11.5px] font-semibold text-sky-400 transition hover:bg-sky-500/30"
+                        >
+                          打开设置中心
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {activeTab === 'media' && config.enableMedia && (
+                          <MediaPanel config={config} media={media} isLight={isLightTheme} />
+                        )}
+                        {activeTab === 'monitor' && config.enableHardware && (
+                          <MonitorPanel hardware={hardware} isLight={isLightTheme} />
+                        )}
+                        {activeTab === 'shelf' && config.enableShelf && (
+                          <ShelfPanel items={shelf} dragHovering={dragHovering} isLight={isLightTheme} />
+                        )}
+                        {activeTab === 'tools' && hasTools && (
+                          <ToolsPanel
+                            config={config}
+                            pomodoro={pomodoro}
+                            onPomodoroChange={setPomodoro}
+                            clipboard={clipboard}
+                            notes={notes}
+                            isLight={isLightTheme}
+                            onInputFocusChange={(focused) => {
+                              setInputFocused(focused);
+                              postToHost(focused ? 'ui:requestFocus' : 'ui:releaseFocus');
+                            }}
+                          />
+                        )}
+                      </>
                     )}
                   </div>
                 </motion.div>
@@ -823,7 +874,6 @@ export function DynamicIsland() {
                   <CompactPill
                     config={config}
                     media={media}
-                    spectrum={spectrum}
                     hardware={hardware}
                     pomodoro={pomodoro}
                     isLight={isLightTheme}
@@ -852,6 +902,9 @@ function playGentleChime() {
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.5);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      ctx.close().catch(() => {});
+    };
     osc.start();
     osc.stop(ctx.currentTime + 0.52);
   } catch {

@@ -80,6 +80,6 @@ cd Cloudlet
 
 ## 🔒 Privacy & License
 
-All configuration, notes, and temporary shelf caches stay strictly local under `%AppData%\Cloudlet\` and `%LocalAppData%\Cloudlet\`. Zero telemetry, zero cloud tracking.
+All configuration, notes, and shelf index files stay strictly local under `%AppData%\Cloudlet\`, with temporary caches under `%LocalAppData%\Cloudlet\`. Clipboard history stays in session memory only (respecting Windows password-manager exclusion formats, with temporary image caches cleared on exit). Zero telemetry, zero cloud tracking.
 
 Licensed under the [MIT License](./LICENSE).

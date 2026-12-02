@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
-import { motion } from 'framer-motion';
 import { ArrowDown, Cpu, Disc3, MemoryStick, Timer } from 'lucide-react';
 import { AppConfig, HardwareStats, MediaState, PomodoroState, formatSpeed, formatTimeSec } from '../types/ipc';
+import { MiniSpectrumBars } from './SpectrumBars';
 
 interface CompactPillProps {
   config: AppConfig;
   media: MediaState;
-  spectrum: number[];
+  staticSpectrum?: number[];
   hardware: HardwareStats;
   pomodoro: PomodoroState;
   isLight: boolean;
@@ -16,7 +16,7 @@ interface CompactPillProps {
 export function CompactPill({
   config,
   media,
-  spectrum,
+  staticSpectrum,
   hardware,
   pomodoro,
   isLight,
@@ -48,7 +48,6 @@ export function CompactPill({
   }
 
   const showMediaCompact = config.enableMedia && media.hasMedia && media.isPlaying;
-  const miniBars = pickMiniSpectrum(spectrum, 5);
   const subTextClass = isLight ? 'text-slate-600' : 'text-white/60';
   const mainTextClass = isLight ? 'text-slate-900' : 'text-white/95';
 
@@ -85,19 +84,11 @@ export function CompactPill({
               {formatTimeSec(pomodoro.remainingSeconds)}
             </span>
           )}
-          <div className="flex h-4 items-end gap-[2.5px] pr-0.5">
-            {miniBars.map((val, idx) => (
-              <motion.span
-                key={idx}
-                className="w-[2.5px] rounded-full"
-                animate={{
-                  height: config.enableSpectrum ? Math.max(3, Math.round(val * 15)) : 4 + ((idx * 3) % 8),
-                }}
-                transition={{ duration: 0.08 }}
-                style={{ backgroundColor: media.accentColor }}
-              />
-            ))}
-          </div>
+          <MiniSpectrumBars
+            enabled={config.enableSpectrum}
+            accentColor={media.accentColor}
+            staticBands={staticSpectrum}
+          />
         </div>
       </div>
     );
@@ -165,15 +156,4 @@ function formatClock(): string {
   const hh = d.getHours().toString().padStart(2, '0');
   const mm = d.getMinutes().toString().padStart(2, '0');
   return `${hh}:${mm}`;
-}
-
-function pickMiniSpectrum(bands: number[], count: number): number[] {
-  if (!bands || bands.length === 0) return [0.22, 0.45, 0.72, 0.38, 0.25];
-  const result: number[] = [];
-  const step = Math.max(1, Math.floor(bands.length / count));
-  for (let i = 0; i < count; i++) {
-    const v = bands[Math.min(bands.length - 1, i * step + 1)] ?? 0;
-    result.push(Math.max(0.14, v));
-  }
-  return result;
 }

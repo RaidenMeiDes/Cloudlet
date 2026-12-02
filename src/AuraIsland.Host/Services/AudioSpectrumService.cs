@@ -5,23 +5,37 @@ namespace AuraIsland.Host.Services;
 
 public sealed class AudioSpectrumService : IDisposable
 {
+    internal enum SampleFormat
+    {
+        Unknown = 0,
+        IeeeFloat32 = 1,
+        Pcm16 = 2
+    }
+
     private const int FftLength = 1024;
     private const int Log2FftLength = 10;
     private const int BandCount = 20;
 
+    private static readonly Guid MediaSubtypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
+    private static readonly Guid MediaSubtypePcm = new("00000001-0000-0010-8000-00aa00389b71");
+
     private WasapiLoopbackCapture? _capture;
+    private volatile int _captureChannels = 2;
+    private volatile SampleFormat _captureSampleFormat = SampleFormat.IeeeFloat32;
+    private volatile bool _capturing;
     private readonly Complex[] _fftBuffer = new Complex[FftLength];
     private readonly float[] _ringBuffer = new float[FftLength];
     private readonly double[] _smoothedBands = new double[BandCount];
     private readonly double[] _hannWindow = new double[FftLength];
     private readonly object _lock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private int _ringPos;
     private DateTime _lastEmit = DateTime.MinValue;
     private DateTime _lastSoundUtc = DateTime.UtcNow;
     private bool _wasActive;
-    private bool _enabled = true;
-    private bool _mediaPlaying;
-    private bool _disposed;
+    private volatile bool _enabled = true;
+    private volatile bool _mediaPlaying;
+    private volatile bool _disposed;
     private readonly System.Threading.Timer _idleSleepTimer;
 
     public event Action<double[]>? SpectrumUpdated;
@@ -75,6 +89,78 @@ public sealed class AudioSpectrumService : IDisposable
         }
     }
 
+    internal static SampleFormat ResolveSampleFormat(WaveFormat format)
+    {
+        if (format.Encoding == WaveFormatEncoding.IeeeFloat && format.BitsPerSample == 32)
+            return SampleFormat.IeeeFloat32;
+        if (format.Encoding == WaveFormatEncoding.Pcm && format.BitsPerSample == 16)
+            return SampleFormat.Pcm16;
+
+        if (format.Encoding == WaveFormatEncoding.Extensible)
+        {
+            if (format is WaveFormatExtensible ext)
+            {
+                if (ext.SubFormat == MediaSubtypeIeeeFloat && format.BitsPerSample == 32)
+                    return SampleFormat.IeeeFloat32;
+                if (ext.SubFormat == MediaSubtypePcm && format.BitsPerSample == 16)
+                    return SampleFormat.Pcm16;
+            }
+            if (format.BitsPerSample == 32) return SampleFormat.IeeeFloat32;
+            if (format.BitsPerSample == 16) return SampleFormat.Pcm16;
+        }
+
+        return SampleFormat.Unknown;
+    }
+
+    internal static int DecodeInterleavedToMono(
+        byte[] buffer,
+        int bytesRecorded,
+        int channels,
+        SampleFormat format,
+        float[] ringBuffer,
+        ref int ringPos)
+    {
+        if (bytesRecorded <= 0 || channels <= 0 || format == SampleFormat.Unknown || ringBuffer.Length == 0)
+            return 0;
+
+        int bytesPerSample = format == SampleFormat.Pcm16 ? 2 : 4;
+        int frameBytes = channels * bytesPerSample;
+        int available = Math.Min(bytesRecorded, buffer.Length);
+        int sampleCount = available / frameBytes;
+        int ringLen = ringBuffer.Length;
+
+        if (format == SampleFormat.IeeeFloat32)
+        {
+            for (int i = 0; i < sampleCount; i++)
+            {
+                int offset = i * frameBytes;
+                float mono = 0f;
+                for (int c = 0; c < channels; c++)
+                {
+                    mono += BitConverter.ToSingle(buffer, offset + c * 4);
+                }
+                ringBuffer[ringPos] = mono / channels;
+                ringPos = (ringPos + 1) % ringLen;
+            }
+        }
+        else if (format == SampleFormat.Pcm16)
+        {
+            for (int i = 0; i < sampleCount; i++)
+            {
+                int offset = i * frameBytes;
+                float mono = 0f;
+                for (int c = 0; c < channels; c++)
+                {
+                    mono += BitConverter.ToInt16(buffer, offset + c * 2) / 32768f;
+                }
+                ringBuffer[ringPos] = mono / channels;
+                ringPos = (ringPos + 1) % ringLen;
+            }
+        }
+
+        return sampleCount;
+    }
+
     private void TryStartCapture()
     {
         lock (_lock)
@@ -82,10 +168,14 @@ public sealed class AudioSpectrumService : IDisposable
             if (_capture != null || _disposed) return;
             try
             {
-                _capture = new WasapiLoopbackCapture();
-                _capture.DataAvailable += OnDataAvailable;
-                _capture.RecordingStopped += OnRecordingStopped;
-                _capture.StartRecording();
+                var cap = new WasapiLoopbackCapture();
+                _captureChannels = Math.Max(1, cap.WaveFormat.Channels);
+                _captureSampleFormat = ResolveSampleFormat(cap.WaveFormat);
+                cap.DataAvailable += OnDataAvailable;
+                cap.RecordingStopped += OnRecordingStopped;
+                _capture = cap;
+                _capturing = true;
+                cap.StartRecording();
             }
             catch
             {
@@ -96,28 +186,14 @@ public sealed class AudioSpectrumService : IDisposable
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (!_enabled || _disposed || e.BytesRecorded <= 0 || _capture == null) return;
+        if (!_enabled || _disposed || !_capturing || e.BytesRecorded <= 0) return;
 
-        int channels = Math.Max(1, _capture.WaveFormat.Channels);
-        int bytesPerSample = Math.Max(4, _capture.WaveFormat.BitsPerSample / 8);
-        int frameBytes = channels * bytesPerSample;
-        int sampleCount = e.BytesRecorded / frameBytes;
+        int channels = _captureChannels;
+        var format = _captureSampleFormat;
+        if (format == SampleFormat.Unknown) return;
 
-        for (int i = 0; i < sampleCount; i++)
-        {
-            int offset = i * frameBytes;
-            float mono = 0f;
-            if (_capture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat && bytesPerSample == 4)
-            {
-                for (int c = 0; c < channels; c++)
-                {
-                    mono += BitConverter.ToSingle(e.Buffer, offset + c * 4);
-                }
-                mono /= channels;
-            }
-            _ringBuffer[_ringPos] = mono;
-            _ringPos = (_ringPos + 1) % FftLength;
-        }
+        int decoded = DecodeInterleavedToMono(e.Buffer, e.BytesRecorded, channels, format, _ringBuffer, ref _ringPos);
+        if (decoded <= 0) return;
 
         var now = DateTime.UtcNow;
         if ((now - _lastEmit).TotalMilliseconds < 33) return; // ~30fps cap
@@ -193,40 +269,58 @@ public sealed class AudioSpectrumService : IDisposable
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
-        // Auto-recover if default audio output device changed
-        if (_enabled && !_disposed)
+        // Auto-recover off the NAudio capture thread to avoid self-deadlock
+        if (!_enabled || _disposed) return;
+
+        CancellationToken token;
+        try { token = _disposeCts.Token; }
+        catch (ObjectDisposedException) { return; }
+
+        _ = Task.Run(async () =>
         {
-            StopCapture();
-            _ = Task.Delay(1500).ContinueWith(_ =>
+            try
             {
-                if (_enabled && !_disposed) TryStartCapture();
-            });
-        }
+                StopCapture();
+                await Task.Delay(1500, token);
+                if (_enabled && !_disposed && !token.IsCancellationRequested)
+                {
+                    TryStartCapture();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, token);
     }
 
     private void StopCapture()
     {
+        WasapiLoopbackCapture? toStop;
         lock (_lock)
         {
-            if (_capture != null)
+            _capturing = false;
+            toStop = _capture;
+            _capture = null;
+        }
+
+        if (toStop != null)
+        {
+            try
             {
-                try
-                {
-                    _capture.DataAvailable -= OnDataAvailable;
-                    _capture.RecordingStopped -= OnRecordingStopped;
-                    _capture.StopRecording();
-                    _capture.Dispose();
-                }
-                catch { }
-                _capture = null;
+                toStop.DataAvailable -= OnDataAvailable;
+                toStop.RecordingStopped -= OnRecordingStopped;
+                toStop.StopRecording();
+                toStop.Dispose();
             }
+            catch { }
         }
     }
 
     public void Dispose()
     {
         _disposed = true;
+        try { _disposeCts.Cancel(); } catch { }
         _idleSleepTimer.Dispose();
         StopCapture();
+        try { _disposeCts.Dispose(); } catch { }
     }
 }

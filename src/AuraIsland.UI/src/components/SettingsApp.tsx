@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -23,6 +23,27 @@ export function SettingsApp() {
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [isElevated, setIsElevated] = useState(false);
   const [hardware, setHardware] = useState<HardwareStats | null>(null);
+  const [appVersion, setAppVersion] = useState('1.1.0');
+
+  const configRef = useRef<AppConfig>(DEFAULT_CONFIG);
+  const saveTimerRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<AppConfig | null>(null);
+
+  const flushPendingSave = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (pendingSaveRef.current) {
+      const toSave = pendingSaveRef.current;
+      pendingSaveRef.current = null;
+      postToHost('config:save', toSave);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => flushPendingSave();
+  }, [flushPendingSave]);
 
   const onHostMessage = useCallback((msg: HostMessage) => {
     if (msg.type === 'settings:init') {
@@ -31,13 +52,20 @@ export function SettingsApp() {
         monitors: MonitorInfo[];
         isElevated: boolean;
         hardware?: HardwareStats;
+        version?: string;
       };
-      if (data.config) setConfig(data.config);
+      if (data.config) {
+        configRef.current = data.config;
+        setConfig(data.config);
+      }
       if (data.monitors) setMonitors(data.monitors);
       setIsElevated(Boolean(data.isElevated));
       if (data.hardware) setHardware(data.hardware);
+      if (data.version) setAppVersion(data.version);
     } else if (msg.type === 'config:update') {
-      setConfig(msg.payload as AppConfig);
+      const incoming = msg.payload as AppConfig;
+      configRef.current = incoming;
+      setConfig(incoming);
     } else if (msg.type === 'monitors:update') {
       setMonitors(msg.payload as MonitorInfo[]);
     }
@@ -49,10 +77,38 @@ export function SettingsApp() {
     postToHost('settings:ready');
   }, []);
 
+  const applyPartialUpdate = useCallback((partial: Partial<AppConfig>, debounce = false) => {
+    const next: AppConfig = { ...configRef.current, ...partial };
+    configRef.current = next;
+    setConfig(() => next);
+
+    if (debounce) {
+      pendingSaveRef.current = next;
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        if (pendingSaveRef.current) {
+          const latest = pendingSaveRef.current;
+          pendingSaveRef.current = null;
+          postToHost('config:save', latest);
+        }
+      }, 150);
+    } else {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
+      postToHost('config:save', next);
+    }
+  }, []);
+
   const patch = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
-    const next = { ...config, [key]: value };
-    setConfig(next);
-    postToHost('config:save', next);
+    applyPartialUpdate({ [key]: value } as Partial<AppConfig>, false);
+  };
+
+  const patchDebounced = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
+    applyPartialUpdate({ [key]: value } as Partial<AppConfig>, true);
   };
 
   return (
@@ -66,7 +122,7 @@ export function SettingsApp() {
             </div>
             <div>
               <div className="text-[14.5px] font-bold tracking-tight text-slate-900">Cloudlet</div>
-              <div className="text-[10.5px] font-medium text-slate-400">云檐 · v1.1.0</div>
+              <div className="select-text text-[10.5px] font-medium text-slate-400">云檐 · v{appVersion}</div>
             </div>
           </div>
 
@@ -198,7 +254,7 @@ export function SettingsApp() {
                 min={55}
                 max={100}
                 unit="%"
-                onChange={(v) => patch('opacity', v / 100)}
+                onChange={(v) => patchDebounced('opacity', v / 100)}
               />
               <SliderRow
                 label="展开面板圆角"
@@ -206,7 +262,7 @@ export function SettingsApp() {
                 min={14}
                 max={34}
                 unit="px"
-                onChange={(v) => patch('cornerRadius', v)}
+                onChange={(v) => patchDebounced('cornerRadius', v)}
               />
               <SliderRow
                 label="整体缩放比例"
@@ -214,7 +270,7 @@ export function SettingsApp() {
                 min={85}
                 max={120}
                 unit="%"
-                onChange={(v) => patch('scale', v / 100)}
+                onChange={(v) => patchDebounced('scale', v / 100)}
               />
               <SliderRow
                 label="顶部悬停边距"
@@ -222,7 +278,7 @@ export function SettingsApp() {
                 min={2}
                 max={24}
                 unit="px"
-                onChange={(v) => patch('topOffset', v)}
+                onChange={(v) => patchDebounced('topOffset', v)}
               />
             </CardGroup>
 
@@ -274,7 +330,7 @@ export function SettingsApp() {
                   min={50}
                   max={500}
                   unit="ms"
-                  onChange={(v) => patch('hoverDelayMs', v)}
+                  onChange={(v) => patchDebounced('hoverDelayMs', v)}
                 />
               )}
 
@@ -287,16 +343,12 @@ export function SettingsApp() {
               <div className="flex items-center justify-between border-t border-slate-100 pt-3">
                 <div>
                   <div className="text-[13px] font-semibold text-slate-800">当前位置偏移</div>
-                  <div className="text-[11.5px] text-slate-500">
+                  <div className="select-text text-[11.5px] text-slate-500">
                     水平 X: {config.offsetX ?? 0}px · 垂直 Y: {config.offsetY ?? 0}px
                   </div>
                 </div>
                 <button
-                  onClick={() => {
-                    const next = { ...config, offsetX: 0, offsetY: 0 };
-                    setConfig(next);
-                    postToHost('config:save', next);
-                  }}
+                  onClick={() => applyPartialUpdate({ offsetX: 0, offsetY: 0 }, false)}
                   disabled={(config.offsetX ?? 0) === 0 && (config.offsetY ?? 0) === 0}
                   className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-45"
                 >
@@ -335,16 +387,16 @@ export function SettingsApp() {
                     value={config.monitorMode}
                     onChange={(e) => {
                       const mode = e.target.value as AppConfig['monitorMode'];
-                      const next: AppConfig = {
-                        ...config,
-                        monitorMode: mode,
-                        monitorDeviceName:
-                          mode === 'specific' && !config.monitorDeviceName && monitors.length > 0
-                            ? monitors[0].deviceName
-                            : config.monitorDeviceName,
-                      };
-                      setConfig(next);
-                      postToHost('config:save', next);
+                      applyPartialUpdate(
+                        {
+                          monitorMode: mode,
+                          monitorDeviceName:
+                            mode === 'specific' && !configRef.current.monitorDeviceName && monitors.length > 0
+                              ? monitors[0].deviceName
+                              : configRef.current.monitorDeviceName,
+                        },
+                        false
+                      );
                     }}
                     className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12.5px] font-medium text-slate-700 outline-none focus:border-indigo-400"
                   >
@@ -478,7 +530,7 @@ export function SettingsApp() {
                   <div className="text-[13.5px] font-semibold text-slate-900">
                     硬件传感器权限模式（当前：{isElevated ? '管理员权限' : '安全普通权限'}）
                   </div>
-                  <div className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
+                  <div className="select-text mt-1 text-[11.5px] leading-relaxed text-slate-500">
                     默认普通权限即可安全采集 CPU/内存/网速以及 NVIDIA 用户态 GPU 温度（{hardware?.gpuName || '自动识别显卡'}），
                     <strong className="text-slate-700">零内核驱动、零反作弊风险</strong>。如需额外读取 CPU 封装温度，可手动开启高精度模式并以管理员权限重启。
                   </div>
@@ -534,7 +586,7 @@ export function SettingsApp() {
 
             <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/70 p-4">
               <div className="mb-1 text-[13px] font-semibold text-emerald-800">Start11 & Wallpaper Engine 零冲突架构</div>
-              <p className="text-[11.5px] leading-relaxed text-emerald-900/75">
+              <p className="select-text text-[11.5px] leading-relaxed text-emerald-900/75">
                 Cloudlet（云檐）基于 .NET 8 WPF + WebView2 混合架构，不修改任务栏与开始菜单（零冲突 Start11），
                 不接管 WorkerW 壁纸层（零冲突 Wallpaper Engine），也不拦截系统原生弹窗。
               </p>

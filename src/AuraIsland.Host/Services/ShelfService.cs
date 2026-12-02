@@ -11,6 +11,9 @@ namespace AuraIsland.Host.Services;
 
 public sealed class ShelfService
 {
+    private const int MaxShelfItems = 40;
+    private const int MaxDataUrlDecodedBytes = 10 * 1024 * 1024;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -22,6 +25,14 @@ public sealed class ShelfService
         ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"
     };
 
+    private static readonly Dictionary<string, string> AllowedImageMimeToExt = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["image/png"] = ".png",
+        ["image/jpeg"] = ".jpg",
+        ["image/webp"] = ".webp",
+        ["image/gif"] = ".gif"
+    };
+
     private readonly string _shelfMetaPath;
     private readonly string _cacheDir;
     private readonly object _lock = new();
@@ -30,9 +41,15 @@ public sealed class ShelfService
     public event Action<List<ShelfItemDto>>? ShelfChanged;
 
     public ShelfService(ConfigService configService)
+        : this(configService.AppDataDir, Path.Combine(configService.LocalCacheDir, "ShelfCache"))
     {
-        _shelfMetaPath = Path.Combine(configService.AppDataDir, "shelf.json");
-        _cacheDir = Path.Combine(configService.LocalCacheDir, "ShelfCache");
+    }
+
+    internal ShelfService(string appDataDir, string cacheDir)
+    {
+        _shelfMetaPath = Path.Combine(appDataDir, "shelf.json");
+        _cacheDir = cacheDir;
+        Directory.CreateDirectory(appDataDir);
         Directory.CreateDirectory(_cacheDir);
         Load();
     }
@@ -51,19 +68,57 @@ public sealed class ShelfService
 
     public void AddFilePaths(IEnumerable<string> paths)
     {
+        // Resolve filesystem metadata and Shell thumbnails OUTSIDE _lock
+        var prepared = new List<(string fullPath, bool isDir, long size, string kind, string name, string? thumb)>();
+        var seenInBatch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string fullPath;
+            try { fullPath = Path.GetFullPath(raw); }
+            catch { continue; }
+            if (!seenInBatch.Add(fullPath)) continue;
+
+            bool isDir = Directory.Exists(fullPath);
+            bool isFile = File.Exists(fullPath);
+            if (!isDir && !isFile) continue;
+
+            bool alreadyTracked;
+            lock (_lock)
+            {
+                alreadyTracked = _items.Any(x => string.Equals(x.Path, fullPath, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (alreadyTracked)
+            {
+                prepared.Add((fullPath, isDir, 0, string.Empty, string.Empty, null));
+                continue;
+            }
+
+            long size = 0;
+            string kind = isDir ? "folder" : "file";
+            if (isFile)
+            {
+                var fi = new FileInfo(fullPath);
+                size = fi.Length;
+                if (ImageExts.Contains(fi.Extension)) kind = "image";
+            }
+
+            string name = isDir ? new DirectoryInfo(fullPath).Name : Path.GetFileName(fullPath);
+            string? thumb = Win32Interop.GetShellThumbnailBase64(fullPath, 96);
+            prepared.Add((fullPath, isDir, size, kind, name, thumb));
+        }
+
+        if (prepared.Count == 0) return;
+
         bool changed = false;
+        List<ShelfItemDto> evicted;
         lock (_lock)
         {
-            foreach (var raw in paths)
+            foreach (var entry in prepared)
             {
-                if (string.IsNullOrWhiteSpace(raw)) continue;
-                string fullPath = Path.GetFullPath(raw);
-                bool isDir = Directory.Exists(fullPath);
-                bool isFile = File.Exists(fullPath);
-                if (!isDir && !isFile) continue;
-
-                // Avoid duplicate exact path; bump to top instead
-                var existing = _items.FirstOrDefault(x => string.Equals(x.Path, fullPath, StringComparison.OrdinalIgnoreCase));
+                var existing = _items.FirstOrDefault(x => string.Equals(x.Path, entry.fullPath, StringComparison.OrdinalIgnoreCase));
                 if (existing != null)
                 {
                     _items.Remove(existing);
@@ -74,36 +129,25 @@ public sealed class ShelfService
                     continue;
                 }
 
-                long size = 0;
-                string kind = isDir ? "folder" : "file";
-                if (isFile)
-                {
-                    var fi = new FileInfo(fullPath);
-                    size = fi.Length;
-                    if (ImageExts.Contains(fi.Extension)) kind = "image";
-                }
-
                 var item = new ShelfItemDto
                 {
-                    Name = isDir ? new DirectoryInfo(fullPath).Name : Path.GetFileName(fullPath),
-                    Path = fullPath,
-                    Kind = kind,
+                    Name = entry.name,
+                    Path = entry.fullPath,
+                    Kind = entry.kind,
                     IsCachedTemp = false,
                     Exists = true,
-                    SizeBytes = size,
-                    ThumbnailBase64 = Win32Interop.GetShellThumbnailBase64(fullPath, 96)
+                    SizeBytes = entry.size,
+                    ThumbnailBase64 = entry.thumb
                 };
 
                 _items.Insert(0, item);
                 changed = true;
             }
 
-            if (_items.Count > 40)
-            {
-                _items.RemoveRange(40, _items.Count - 40);
-            }
+            evicted = TrimExcessItemsLocked();
         }
 
+        DeleteEvictedTempFiles(evicted);
         if (changed)
         {
             SaveAndNotify();
@@ -114,7 +158,8 @@ public sealed class ShelfService
     {
         if (string.IsNullOrWhiteSpace(text)) return;
 
-        string fileName = $"snippet_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
+        string suffix = Guid.NewGuid().ToString("N")[..6];
+        string fileName = $"snippet_{DateTime.Now:yyyyMMdd_HHmmss}_{suffix}.txt";
         string fullPath = Path.Combine(_cacheDir, fileName);
         File.WriteAllText(fullPath, text);
 
@@ -132,31 +177,99 @@ public sealed class ShelfService
             TextPreview = preview
         };
 
+        List<ShelfItemDto> evicted;
         lock (_lock)
         {
             _items.Insert(0, item);
+            evicted = TrimExcessItemsLocked();
         }
+        DeleteEvictedTempFiles(evicted);
         SaveAndNotify();
+    }
+
+    internal static bool TryParseImageDataUrl(string dataUrl, string? suggestedName, out byte[] bytes, out string safeFileName)
+    {
+        bytes = Array.Empty<byte>();
+        safeFileName = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(dataUrl)) return false;
+        int commaIdx = dataUrl.IndexOf(',');
+        if (commaIdx <= 0) return false;
+
+        string header = dataUrl[..commaIdx].Trim();
+        if (!header.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+            !header.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string mime = header[5..^7].Trim();
+        if (!AllowedImageMimeToExt.TryGetValue(mime, out string? safeExt))
+        {
+            return false;
+        }
+
+        string base64Part = dataUrl[(commaIdx + 1)..].Trim();
+        // Fast pre-check before allocating decoded buffer (base64 expands by ~4/3)
+        if (base64Part.Length == 0 || base64Part.Length > (MaxDataUrlDecodedBytes / 3 + 2) * 4)
+        {
+            return false;
+        }
+
+        try
+        {
+            bytes = Convert.FromBase64String(base64Part);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (bytes.Length == 0 || bytes.Length > MaxDataUrlDecodedBytes)
+        {
+            bytes = Array.Empty<byte>();
+            return false;
+        }
+
+        string baseName = string.Empty;
+        if (!string.IsNullOrWhiteSpace(suggestedName))
+        {
+            // Strip any directory segments and untrusted extensions (e.g. .exe, .bat)
+            string leaf = Path.GetFileName(suggestedName.Replace('\\', '/'));
+            baseName = Path.GetFileNameWithoutExtension(leaf);
+            foreach (var bad in Path.GetInvalidFileNameChars())
+            {
+                baseName = baseName.Replace(bad, '_');
+            }
+            baseName = baseName.Trim().Trim('.');
+            if (baseName.Length > 64) baseName = baseName[..64];
+        }
+
+        string suffix = Guid.NewGuid().ToString("N")[..6];
+        if (string.IsNullOrWhiteSpace(baseName))
+        {
+            baseName = $"image_{DateTime.Now:yyyyMMdd_HHmmss}";
+        }
+
+        safeFileName = $"{baseName}_{suffix}{safeExt}";
+        return true;
     }
 
     public void AddImageDataUrl(string dataUrl, string? suggestedName = null)
     {
         try
         {
-            int commaIdx = dataUrl.IndexOf(',');
-            if (commaIdx < 0) return;
-            var bytes = Convert.FromBase64String(dataUrl[(commaIdx + 1)..]);
-            string ext = dataUrl.Contains("image/jpeg") ? ".jpg" : ".png";
-            string safeName = string.IsNullOrWhiteSpace(suggestedName)
-                ? $"image_{DateTime.Now:yyyyMMdd_HHmmss}{ext}"
-                : Path.GetFileName(suggestedName);
-            foreach (var bad in Path.GetInvalidFileNameChars())
-            {
-                safeName = safeName.Replace(bad, '_');
-            }
-            string fileName = string.IsNullOrWhiteSpace(safeName) ? $"image_{DateTime.Now:yyyyMMdd_HHmmss}{ext}" : safeName;
+            if (!TryParseImageDataUrl(dataUrl, suggestedName, out var bytes, out var fileName))
+                return;
+
             string fullPath = Path.Combine(_cacheDir, fileName);
             File.WriteAllBytes(fullPath, bytes);
+
+            string? thumb = Win32Interop.GetShellThumbnailBase64(fullPath, 96);
+            if (string.IsNullOrEmpty(thumb) && dataUrl.Length <= 256_000)
+            {
+                thumb = dataUrl;
+            }
 
             var item = new ShelfItemDto
             {
@@ -166,13 +279,16 @@ public sealed class ShelfService
                 IsCachedTemp = true,
                 Exists = true,
                 SizeBytes = bytes.Length,
-                ThumbnailBase64 = Win32Interop.GetShellThumbnailBase64(fullPath, 96) ?? dataUrl
+                ThumbnailBase64 = thumb
             };
 
+            List<ShelfItemDto> evicted;
             lock (_lock)
             {
                 _items.Insert(0, item);
+                evicted = TrimExcessItemsLocked();
             }
+            DeleteEvictedTempFiles(evicted);
             SaveAndNotify();
         }
         catch { }
@@ -236,7 +352,8 @@ public sealed class ShelfService
                 var img = System.Windows.Clipboard.GetImage();
                 if (img != null)
                 {
-                    string fileName = $"clip_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+                    string suffix = Guid.NewGuid().ToString("N")[..6];
+                    string fileName = $"clip_{DateTime.Now:yyyyMMdd_HHmmss}_{suffix}.png";
                     string fullPath = Path.Combine(_cacheDir, fileName);
                     var encoder = new PngBitmapEncoder();
                     encoder.Frames.Add(BitmapFrame.Create(img));
@@ -255,7 +372,13 @@ public sealed class ShelfService
                         SizeBytes = new FileInfo(fullPath).Length,
                         ThumbnailBase64 = Win32Interop.GetShellThumbnailBase64(fullPath, 96)
                     };
-                    lock (_lock) { _items.Insert(0, item); }
+                    List<ShelfItemDto> evicted;
+                    lock (_lock)
+                    {
+                        _items.Insert(0, item);
+                        evicted = TrimExcessItemsLocked();
+                    }
+                    DeleteEvictedTempFiles(evicted);
                     SaveAndNotify();
                     return "已将剪贴板截图收入暂存架";
                 }
@@ -349,6 +472,22 @@ public sealed class ShelfService
         Save();
     }
 
+    private List<ShelfItemDto> TrimExcessItemsLocked()
+    {
+        if (_items.Count <= MaxShelfItems) return [];
+        var evicted = _items.GetRange(MaxShelfItems, _items.Count - MaxShelfItems);
+        _items.RemoveRange(MaxShelfItems, _items.Count - MaxShelfItems);
+        return evicted;
+    }
+
+    private static void DeleteEvictedTempFiles(List<ShelfItemDto> evicted)
+    {
+        foreach (var item in evicted)
+        {
+            if (item.IsCachedTemp) TryDeleteTempFile(item.Path);
+        }
+    }
+
     private static void TryDeleteTempFile(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); } catch { }
@@ -358,24 +497,27 @@ public sealed class ShelfService
     {
         try
         {
-            if (!File.Exists(_shelfMetaPath)) return;
-            var json = File.ReadAllText(_shelfMetaPath);
-            var loaded = JsonSerializer.Deserialize<List<ShelfItemDto>>(json, JsonOptions);
+            var loaded = AtomicFileStore.ReadJsonWithFallback<List<ShelfItemDto>>(_shelfMetaPath, JsonOptions);
             if (loaded == null) return;
 
+            // Compute existence & thumbnails OUTSIDE _lock
+            foreach (var item in loaded)
+            {
+                item.Exists = File.Exists(item.Path) || Directory.Exists(item.Path);
+                if (item.Exists && string.IsNullOrEmpty(item.ThumbnailBase64) && item.Kind != "text")
+                {
+                    item.ThumbnailBase64 = Win32Interop.GetShellThumbnailBase64(item.Path, 96);
+                }
+            }
+
+            List<ShelfItemDto> evicted;
             lock (_lock)
             {
                 _items.Clear();
-                foreach (var item in loaded)
-                {
-                    item.Exists = File.Exists(item.Path) || Directory.Exists(item.Path);
-                    if (item.Exists && string.IsNullOrEmpty(item.ThumbnailBase64) && item.Kind != "text")
-                    {
-                        item.ThumbnailBase64 = Win32Interop.GetShellThumbnailBase64(item.Path, 96);
-                    }
-                    _items.Add(item);
-                }
+                _items.AddRange(loaded);
+                evicted = TrimExcessItemsLocked();
             }
+            DeleteEvictedTempFiles(evicted);
         }
         catch { }
     }
@@ -386,7 +528,7 @@ public sealed class ShelfService
         {
             List<ShelfItemDto> snapshot;
             lock (_lock) { snapshot = _items.ToList(); }
-            File.WriteAllText(_shelfMetaPath, JsonSerializer.Serialize(snapshot, JsonOptions));
+            AtomicFileStore.WriteTextAtomic(_shelfMetaPath, JsonSerializer.Serialize(snapshot, JsonOptions));
         }
         catch { }
     }

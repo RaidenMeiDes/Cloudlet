@@ -33,6 +33,18 @@ public sealed class UiBoundsPayload
     public bool InteractiveFocus { get; set; }
 }
 
+public sealed class MediaTimelineDto
+{
+    [JsonPropertyName("positionSec")]
+    public double PositionSec { get; set; }
+
+    [JsonPropertyName("durationSec")]
+    public double DurationSec { get; set; }
+
+    [JsonPropertyName("isPlaying")]
+    public bool IsPlaying { get; set; }
+}
+
 public sealed class FullStateSnapshot
 {
     [JsonPropertyName("config")]

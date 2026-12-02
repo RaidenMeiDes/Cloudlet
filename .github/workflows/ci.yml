@@ -8,10 +8,10 @@ on:
     branches: [ main ]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-windows:
+  build:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -34,26 +34,57 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Build UI & Portable Package
+      - name: Typecheck & Build UI
+        working-directory: src/AuraIsland.UI
         shell: pwsh
-        run: ./build.ps1 -Zip
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm build
 
-      - name: Build Self-Contained Package
+      - name: Run Host Unit Tests
+        shell: pwsh
+        run: dotnet run --project tests/AuraIsland.Host.Tests/AuraIsland.Host.Tests.csproj -c Release
+
+      - name: Publish Portable Package
+        shell: pwsh
+        run: ./build.ps1 -SkipUi -Zip -CI
+
+      - name: Publish Self-Contained Package
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        run: ./build.ps1 -SelfContained -Zip
+        run: ./build.ps1 -SkipUi -SelfContained -Zip -CI
 
-      - name: Upload Build Artifact
+      - name: Upload Portable Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Cloudlet-win-x64-portable
           path: dist/Cloudlet-win-x64-portable.zip
 
-      - name: Create GitHub Release
+      - name: Upload Standalone Artifact
         if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cloudlet-win-x64-standalone
+          path: dist/Cloudlet-win-x64-standalone.zip
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/Cloudlet-win-x64-portable.zip
-            dist/Cloudlet-win-x64-standalone.zip
+            release-assets/Cloudlet-win-x64-portable.zip
+            release-assets/Cloudlet-win-x64-standalone.zip

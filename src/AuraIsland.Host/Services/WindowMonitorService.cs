@@ -59,7 +59,7 @@ public sealed class WindowMonitorService
         return Screen.PrimaryScreen ?? screens[0];
     }
 
-    public WindowContextDto InspectContext(Screen targetScreen, IntPtr ownWindowHandle, AppConfig config)
+    public WindowContextDto InspectContext(Screen targetScreen, IntPtr ownWindowHandle, AppConfig config, bool? isLightSystemTheme = null)
     {
         bool isFullscreen = false;
         bool isMaximized = false;
@@ -122,7 +122,7 @@ public sealed class WindowMonitorService
         {
             IsFullscreen = isFullscreen,
             IsMaximized = isMaximized,
-            IsLightSystemTheme = Win32Interop.IsSystemLightTheme(),
+            IsLightSystemTheme = isLightSystemTheme ?? Win32Interop.IsSystemLightTheme(),
             DragNearTop = false
         };
     }

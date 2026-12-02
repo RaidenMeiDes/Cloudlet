@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Clipboard as ClipboardIcon,
@@ -49,6 +49,15 @@ export function ToolsPanel({
   const [clipQuery, setClipQuery] = useState('');
   const [noteDraft, setNoteDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (availableSubs.length > 0 && !availableSubs.some((s) => s.id === sub)) {
@@ -100,7 +109,11 @@ export function ToolsPanel({
   const handleCopyClip = (id: string) => {
     postToHost('clipboard:copy', { id });
     setCopiedId(id);
-    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1100);
+    if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? null : prev));
+      copiedTimerRef.current = null;
+    }, 1100);
   };
 
   const handleAddNote = () => {
@@ -217,7 +230,7 @@ export function ToolsPanel({
       )}
 
       {/* Sub 2: Clipboard History */}
-      {sub === 'clipboard' && (
+      {sub === 'clipboard' && config.enableClipboard !== false && (
         <div className="flex flex-1 flex-col gap-1.5 overflow-hidden">
           <div className="flex items-center gap-1.5">
             <input
@@ -318,7 +331,7 @@ export function ToolsPanel({
       )}
 
       {/* Sub 3: Quick Notes / Todo */}
-      {sub === 'notes' && (
+      {sub === 'notes' && config.enableNotes !== false && (
         <div className="flex flex-1 flex-col gap-1.5 overflow-hidden">
           <div className="flex items-center gap-1.5">
             <input

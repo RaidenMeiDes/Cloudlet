@@ -60,7 +60,7 @@ public sealed class ConfigService
         catch { }
     }
 
-    public static bool IsElevated()
+    private static readonly Lazy<bool> CachedIsElevated = new(() =>
     {
         try
         {
@@ -72,9 +72,11 @@ public sealed class ConfigService
         {
             return false;
         }
-    }
+    });
 
-    public static bool RestartAsAdmin()
+    public static bool IsElevated() => CachedIsElevated.Value;
+
+    public static bool RestartAsAdmin(string arguments = "--restart-wait")
     {
         try
         {
@@ -84,6 +86,7 @@ public sealed class ConfigService
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
+                Arguments = arguments,
                 UseShellExecute = true,
                 Verb = "runas"
             };
@@ -98,25 +101,19 @@ public sealed class ConfigService
 
     private AppConfig Load()
     {
-        try
-        {
-            if (File.Exists(ConfigPath))
-            {
-                var json = File.ReadAllText(ConfigPath);
-                var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (cfg != null) return cfg;
-            }
-        }
-        catch { }
-
-        return new AppConfig();
+        var cfg = AtomicFileStore.ReadJsonWithFallback<AppConfig>(ConfigPath, JsonOptions);
+        return (cfg ?? new AppConfig()).Sanitize();
     }
 
     public void Update(AppConfig updated)
     {
-        Current = updated;
+        bool prevAutostart = Current.Autostart;
+        Current = updated.Sanitize();
         Save();
-        ApplyAutostart(Current.Autostart);
+        if (Current.Autostart != prevAutostart)
+        {
+            ApplyAutostart(Current.Autostart);
+        }
         ConfigChanged?.Invoke(Current);
     }
 
@@ -125,7 +122,7 @@ public sealed class ConfigService
         try
         {
             var json = JsonSerializer.Serialize(Current, JsonOptions);
-            File.WriteAllText(ConfigPath, json);
+            AtomicFileStore.WriteTextAtomic(ConfigPath, json);
         }
         catch { }
     }
@@ -137,18 +134,25 @@ public sealed class ConfigService
             using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: true);
             if (key == null) return;
 
-            // Always remove legacy AuraIsland autostart entry to avoid duplicates
-            key.DeleteValue(LegacyRunValueName, throwOnMissingValue: false);
+            // Always remove legacy AuraIsland autostart entry if present
+            if (key.GetValue(LegacyRunValueName) != null)
+            {
+                key.DeleteValue(LegacyRunValueName, throwOnMissingValue: false);
+            }
 
             if (enable)
             {
                 var exePath = Environment.ProcessPath;
                 if (!string.IsNullOrEmpty(exePath))
                 {
-                    key.SetValue(AppRunValueName, $"\"{exePath}\"");
+                    string expected = $"\"{exePath}\"";
+                    if (!string.Equals(key.GetValue(AppRunValueName) as string, expected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        key.SetValue(AppRunValueName, expected);
+                    }
                 }
             }
-            else
+            else if (key.GetValue(AppRunValueName) != null)
             {
                 key.DeleteValue(AppRunValueName, throwOnMissingValue: false);
             }

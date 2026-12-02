@@ -35,17 +35,19 @@ public sealed class TrayAndHotkeyService : IDisposable
         _notifyIcon.DoubleClick += (_, _) => OpenSettingsRequested?.Invoke();
     }
 
-    public void RegisterHotkey(IntPtr hwnd, string hotkeyExpr)
+    public bool RegisterHotkey(IntPtr hwnd, string hotkeyExpr)
     {
         UnregisterHotkey();
         _hotkeyHwnd = hwnd;
 
-        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(hotkeyExpr)) return;
+        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(hotkeyExpr))
+            return true;
 
-        if (TryParseHotkey(hotkeyExpr, out uint mods, out uint vk))
-        {
-            _hotkeyRegistered = Win32Interop.RegisterHotKey(hwnd, HotkeyId, mods | Win32Interop.MOD_NOREPEAT, vk);
-        }
+        if (!TryParseHotkey(hotkeyExpr, out uint mods, out uint vk))
+            return false;
+
+        _hotkeyRegistered = Win32Interop.RegisterHotKey(hwnd, HotkeyId, mods | Win32Interop.MOD_NOREPEAT, vk);
+        return _hotkeyRegistered;
     }
 
     public void UnregisterHotkey()
@@ -67,7 +69,7 @@ public sealed class TrayAndHotkeyService : IDisposable
         return false;
     }
 
-    private static bool TryParseHotkey(string expr, out uint modifiers, out uint vk)
+    internal static bool TryParseHotkey(string expr, out uint modifiers, out uint vk)
     {
         modifiers = 0;
         vk = 0;

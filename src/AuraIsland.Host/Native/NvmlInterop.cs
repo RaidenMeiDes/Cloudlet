@@ -38,11 +38,13 @@ public sealed class NvmlInterop : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NvmlDeviceGetUtilizationRatesDelegate(IntPtr device, out NvmlUtilization utilization);
 
+    private readonly object _lock = new();
     private IntPtr _libHandle;
     private IntPtr _deviceHandle;
     private NvmlShutdownDelegate? _shutdown;
     private NvmlDeviceGetTemperatureDelegate? _getTemperature;
     private NvmlDeviceGetUtilizationRatesDelegate? _getUtilization;
+    private bool _disposed;
 
     public bool IsAvailable { get; private set; }
     public string GpuName { get; private set; } = string.Empty;
@@ -116,27 +118,30 @@ public sealed class NvmlInterop : IDisposable
 
     public (double? usage, double? temp) ReadMetrics()
     {
-        if (!IsAvailable || _deviceHandle == IntPtr.Zero)
-            return (null, null);
-
-        double? usage = null;
-        double? temp = null;
-
-        try
+        lock (_lock)
         {
-            if (_getUtilization != null && _getUtilization(_deviceHandle, out var util) == NVML_SUCCESS)
-            {
-                usage = util.Gpu;
-            }
+            if (_disposed || !IsAvailable || _deviceHandle == IntPtr.Zero || _libHandle == IntPtr.Zero)
+                return (null, null);
 
-            if (_getTemperature != null && _getTemperature(_deviceHandle, NVML_TEMPERATURE_GPU, out uint t) == NVML_SUCCESS)
+            double? usage = null;
+            double? temp = null;
+
+            try
             {
-                temp = t;
+                if (_getUtilization != null && _getUtilization(_deviceHandle, out var util) == NVML_SUCCESS)
+                {
+                    usage = util.Gpu;
+                }
+
+                if (_getTemperature != null && _getTemperature(_deviceHandle, NVML_TEMPERATURE_GPU, out uint t) == NVML_SUCCESS)
+                {
+                    temp = t;
+                }
             }
+            catch { }
+
+            return (usage, temp);
         }
-        catch { }
-
-        return (usage, temp);
     }
 
     private T? GetProc<T>(string name) where T : Delegate
@@ -152,6 +157,9 @@ public sealed class NvmlInterop : IDisposable
     {
         IsAvailable = false;
         _deviceHandle = IntPtr.Zero;
+        _shutdown = null;
+        _getTemperature = null;
+        _getUtilization = null;
         if (_libHandle != IntPtr.Zero)
         {
             try { NativeLibrary.Free(_libHandle); } catch { }
@@ -161,10 +169,15 @@ public sealed class NvmlInterop : IDisposable
 
     public void Dispose()
     {
-        if (IsAvailable)
+        lock (_lock)
         {
-            try { _shutdown?.Invoke(); } catch { }
+            if (_disposed) return;
+            _disposed = true;
+            if (IsAvailable)
+            {
+                try { _shutdown?.Invoke(); } catch { }
+            }
+            Cleanup();
         }
-        Cleanup();
     }
 }
